@@ -7,7 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import {
   SpecLockManifestSchema,
   type ExtractedContract,
@@ -35,6 +35,32 @@ function walkFiles(dir: string, extension: string): string[] {
     if (st.isDirectory()) {
       out.push(...walkFiles(full, extension));
     } else if (st.isFile() && full.endsWith(extension)) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+const LOCKED_CONFIG_BASENAMES = new Set(["antt-project.json", "BUILD.bazel"]);
+
+function walkConfigFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    if (
+      entry === ".git" ||
+      entry === "node_modules" ||
+      entry === ".memorygraph" ||
+      entry === "target" ||
+      entry.startsWith("bazel-")
+    ) {
+      continue;
+    }
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...walkConfigFiles(full));
+    } else if (st.isFile() && LOCKED_CONFIG_BASENAMES.has(basename(full))) {
       out.push(full);
     }
   }
@@ -248,14 +274,20 @@ export function extractRtContracts(
 
 function computeManifestHash(
   specFiles: Record<string, string>,
-  rtContracts: Record<string, ExtractedContract[]>
+  rtContracts: Record<string, ExtractedContract[]>,
+  configFiles: Record<string, string> = {}
 ): string {
   const sortedSpecKeys = Object.keys(specFiles).sort();
   const sortedRtKeys = Object.keys(rtContracts).sort();
-  const canonical = JSON.stringify({
+  const sortedConfigKeys = Object.keys(configFiles).sort();
+  const payload: Record<string, unknown> = {
     specFiles: sortedSpecKeys.map((k) => [k, specFiles[k]]),
     rtContracts: sortedRtKeys.map((k) => [k, rtContracts[k]]),
-  });
+  };
+  if (sortedConfigKeys.length > 0) {
+    payload.configFiles = sortedConfigKeys.map((k) => [k, configFiles[k]]);
+  }
+  const canonical = JSON.stringify(payload);
   return sha256Text(canonical);
 }
 
@@ -266,6 +298,7 @@ export function createSpecLock(
   const absRoot = resolve(crateDir);
   const specFilePaths = walkFiles(join(absRoot, "specs"), ".antt");
   const rtFilePaths = walkFiles(join(absRoot, "src"), ".rt");
+  const configFilePaths = walkConfigFiles(absRoot);
 
   const specFiles: Record<string, string> = {};
   for (const fullPath of specFilePaths) {
@@ -283,6 +316,15 @@ export function createSpecLock(
     rtContracts[rel] = extractRtContracts(rel, source);
   }
 
+  const configFiles: Record<string, string> = {};
+  for (const fullPath of configFilePaths) {
+    const rel = relative(absRoot, fullPath);
+    configFiles[rel] = sha256File(fullPath);
+    if (options.makeSpecsReadOnly) {
+      chmodSync(fullPath, 0o444);
+    }
+  }
+
   const manifest: SpecLockManifest = {
     version: 1,
     createdAt: new Date().toISOString(),
@@ -290,7 +332,8 @@ export function createSpecLock(
     approvedBy: options.approvedBy ?? "human",
     specFiles,
     rtContracts,
-    manifestHash: computeManifestHash(specFiles, rtContracts),
+    configFiles,
+    manifestHash: computeManifestHash(specFiles, rtContracts, configFiles),
   };
 
   writeFileSync(
@@ -317,10 +360,14 @@ export function unlockSpecsWritable(crateDir: string): void {
   for (const fullPath of walkFiles(join(absRoot, "specs"), ".antt")) {
     chmodSync(fullPath, 0o644);
   }
+  for (const fullPath of walkConfigFiles(absRoot)) {
+    chmodSync(fullPath, 0o644);
+  }
 }
 
 /**
- * Verifies that neither `specs/*.antt` files nor `.rt` contract clauses
+ * Verifies that neither `specs/*.antt` files, locked project manifests
+ * (`antt-project.json`, `BUILD.bazel`), nor `.rt` contract clauses
  * (`requires`, `ensures`, `#[total]`, `#[never_panics]`, `ghost`) were
  * tampered with or weakened after human approval.
  *
@@ -332,11 +379,13 @@ export function verifySpecLock(
 ): { verified: boolean; violations: SpecLockViolation[] } {
   const absRoot = resolve(crateDir);
   const violations: SpecLockViolation[] = [];
+  const configFiles = manifest.configFiles ?? {};
 
   // 1. Check manifest self-integrity
   const expectedHash = computeManifestHash(
     manifest.specFiles,
-    manifest.rtContracts
+    manifest.rtContracts,
+    configFiles
   );
   if (expectedHash !== manifest.manifestHash) {
     violations.push({
@@ -419,6 +468,27 @@ export function verifySpecLock(
           detail: `Contract for "${expected.symbol}" changed (expected ${expected.sha256.slice(0, 12)}, got ${actual.sha256.slice(0, 12)})`,
         });
       }
+    }
+  }
+
+  // 4. Check locked project/build manifests (antt-project.json, BUILD.bazel)
+  for (const [relPath, expectedSha] of Object.entries(configFiles)) {
+    const fullPath = join(absRoot, relPath);
+    if (!existsSync(fullPath)) {
+      violations.push({
+        code: "CONFIG_FILE_DELETED",
+        path: relPath,
+        detail: `Locked project manifest was deleted`,
+      });
+      continue;
+    }
+    const actualSha = sha256File(fullPath);
+    if (actualSha !== expectedSha) {
+      violations.push({
+        code: "CONFIG_FILE_MODIFIED",
+        path: relPath,
+        detail: `Locked project manifest modified (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
+      });
     }
   }
 

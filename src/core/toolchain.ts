@@ -402,12 +402,14 @@ export function runRattleProvedBuild(
 
 /**
  * Runs `antt check` against a file or directory.
- * Defaults to `--no-cache` so cached/forged artifacts are never trusted.
+ * Defaults to `--no-cache` and zero holes so cached/forged artifacts and
+ * incomplete proofs are never trusted during verification.
+ * Set `allowHoles: true` only for opt-in iterative proof development.
  */
 export function runAnttCheck(
   config: HarnessConfig,
   targetPath: string,
-  options: { noCache?: boolean; cwd?: string } = {}
+  options: { noCache?: boolean; allowHoles?: boolean; cwd?: string } = {}
 ): AnttCheckResult {
   if (!config.anttBinPath || !existsSync(config.anttBinPath)) {
     return {
@@ -425,6 +427,9 @@ export function runAnttCheck(
   const args = [config.anttBinPath, "check"];
   if (options.noCache !== false) {
     args.push("--no-cache");
+  }
+  if (options.allowHoles === true) {
+    args.push("--allow-holes", "--goals");
   }
   args.push(resolve(targetPath));
 
@@ -445,7 +450,9 @@ export function runAnttCheck(
 
   const openGoals = combined
     .split("\n")
-    .filter((l) => /^\s*(goal|error:|hole)/i.test(l))
+    .filter((l) =>
+      /(?:^\s*(?:goal|error:|hole|⊢)|:\d+:\d+:\s*(?:goal|error|hole))/i.test(l)
+    )
     .map((l) => l.trim());
 
   const diagnostics = combined
@@ -453,8 +460,10 @@ export function runAnttCheck(
     .filter((l) => l.trim().length > 0 && !l.startsWith("antt: cache:"))
     .map((l) => l.trim());
 
+  const holesOk = options.allowHoles === true ? true : holes === 0;
+
   return {
-    passed: out.exitCode === 0 && rejected === 0 && holes === 0,
+    passed: out.exitCode === 0 && rejected === 0 && holesOk,
     exitCode: out.exitCode,
     admittedDeclarations: admitted,
     rejectedDeclarations: rejected,
@@ -467,18 +476,16 @@ export function runAnttCheck(
 
 export function runAnttInfoJson(
   config: HarnessConfig,
-  targetSpec: string
+  targetSpec: string,
+  options: { cwd?: string } = {}
 ): { ok: boolean; json: unknown; raw: string } {
   if (!config.anttBinPath || !existsSync(config.anttBinPath)) {
     return { ok: false, json: null, raw: "antt binary not found" };
   }
-  const out = runSubprocess([
-    config.anttBinPath,
-    "info",
-    "--json",
-    "--no-cache",
-    targetSpec,
-  ]);
+  const out = runSubprocess(
+    [config.anttBinPath, "info", "--json", "--no-cache", targetSpec],
+    { cwd: options.cwd }
+  );
   if (out.exitCode !== 0) {
     return { ok: false, json: null, raw: out.stderr || out.stdout };
   }

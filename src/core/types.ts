@@ -53,7 +53,9 @@ export const SpecLockManifestSchema = z.object({
   specFiles: z.record(z.string(), z.string()),
   /** Relative path -> extracted contracts from .rt source files */
   rtContracts: z.record(z.string(), z.array(ExtractedContractSchema)),
-  /** SHA-256 over canonicalized specFiles + rtContracts */
+  /** Relative path -> SHA-256 of locked project/build manifests (antt-project.json, BUILD.bazel) */
+  configFiles: z.record(z.string(), z.string()).default({}),
+  /** SHA-256 over canonicalized specFiles + rtContracts (+ configFiles when present) */
   manifestHash: z.string(),
 });
 
@@ -68,6 +70,8 @@ export const SpecLockViolationSchema = z.object({
     "CONTRACT_MODIFIED",
     "CONTRACT_REMOVED",
     "RT_FILE_DELETED",
+    "CONFIG_FILE_MODIFIED",
+    "CONFIG_FILE_DELETED",
   ]),
   path: z.string(),
   detail: z.string(),
@@ -107,6 +111,7 @@ export const TcbItemSchema = z.object({
     "native_extension",
     "unverified_frontend",
     "cache_trust",
+    "mutation_inconclusive",
   ]),
   file: z.string().optional(),
   line: z.number().int().positive().optional(),
@@ -152,9 +157,19 @@ export const MutantResultSchema = z.object({
 
 export type MutantResult = z.infer<typeof MutantResultSchema>;
 
+export const MutationStatusSchema = z.enum([
+  "STRONG_SPEC",
+  "WEAK_SPEC_DETECTED",
+  "NO_MUTANTS",
+  "BASELINE_FAILED",
+]);
+
+export type MutationStatus = z.infer<typeof MutationStatusSchema>;
+
 export const MutationReportSchema = z.object({
   crateDir: z.string(),
   baselinePassed: z.boolean(),
+  status: MutationStatusSchema,
   totalMutants: z.number().int().nonnegative(),
   killed: z.number().int().nonnegative(),
   survived: z.number().int().nonnegative(),

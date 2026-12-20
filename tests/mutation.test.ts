@@ -12,6 +12,7 @@ import {
 import {
   formatReceiptMarkdown,
   verifyCrateAndBuildReceipt,
+  verifyCrateAndBuildReceiptAsync,
 } from "../src/core/receipt.ts";
 
 const tempDirs: string[] = [];
@@ -182,6 +183,224 @@ weak_spec = refl
     const md = formatReceiptMarkdown(receipt);
     expect(md).toContain("WEAK_SPEC");
     expect(md).toContain("WEAK CONTRACT");
+    }
+  );
+
+  test("AnTT mutator only mutates RHS (never LHS patterns) and covers - -> + and true <-> false", () => {
+    const dir = makeTempDir();
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(
+      join(dir, "src", "Ops.antt"),
+      `data Nat : Type 0 where
+  zero : Nat
+  suc  : Nat → Nat
+
+data Bool : Type 0 where
+  true  : Bool
+  false : Bool
+
+zero - _ = zero
+(suc m) - (suc n) = m - n
+cond true x _ = x
+cond false _ y = y
+is_zero zero = true
+is_zero (suc _) = false
+`,
+      "utf8"
+    );
+
+    const mutants = generateCandidateMutants(dir, { maxMutants: 50 });
+
+    // `zero - _ = zero` must mutate ONLY the RHS `zero`, never the LHS `zero`
+    const zeroSub = mutants.find((m) => m.originalLine === "zero - _ = zero");
+    expect(zeroSub).toBeDefined();
+    expect(zeroSub!.operator).toBe("antt_nat_perturb");
+    expect(zeroSub!.mutatedLine).toBe("zero - _ = (suc zero)");
+
+    // `(suc m) - (suc n) = m - n` must mutate ONLY the RHS `-` to `+`, leaving LHS `-` intact
+    const subOp = mutants.find(
+      (m) => m.originalLine === "(suc m) - (suc n) = m - n"
+    );
+    expect(subOp).toBeDefined();
+    expect(subOp!.operator).toBe("antt_op_flip");
+    expect(subOp!.mutatedLine).toBe("(suc m) - (suc n) = m + n");
+
+    // `cond true x _ = x` and `cond false _ y = y` have booleans ONLY on LHS -> never mutated
+    expect(
+      mutants.some((m) => m.originalLine.startsWith("cond "))
+    ).toBe(false);
+
+    // `is_zero zero = true` mutates RHS `true` -> `false`, never LHS `zero`
+    const isZeroMutants = mutants.filter(
+      (m) => m.originalLine === "is_zero zero = true"
+    );
+    expect(isZeroMutants).toHaveLength(1);
+    expect(isZeroMutants[0]!.mutatedLine).toBe("is_zero zero = false");
+
+    // `is_zero (suc _) = false` mutates RHS `false` -> `true`
+    const isSucMutant = mutants.find(
+      (m) => m.originalLine === "is_zero (suc _) = false"
+    );
+    expect(isSucMutant).toBeDefined();
+    expect(isSucMutant!.mutatedLine).toBe("is_zero (suc _) = true");
+  });
+
+  test.skipIf(skipLiveAnttInCi)(
+    "LIVE AnTT: cross-file Decision (Allow/Deny) defined in specs/Policy.antt is mutated in src/Checker.antt and killed by proofs",
+    async () => {
+      const config = loadConfig();
+      const dir = makeTempDir();
+      mkdirSync(join(dir, "specs"), { recursive: true });
+      mkdirSync(join(dir, "src"), { recursive: true });
+
+      writeFileSync(
+        join(dir, "antt-project.json"),
+        JSON.stringify(
+          {
+            name: "rbac_demo",
+            src: "src",
+            mounts: { rbac_demo_specs: "./specs" },
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "specs", "antt-project.json"),
+        JSON.stringify({ name: "rbac_demo_specs", src: "." }, null, 2),
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "specs", "Lib.antt"),
+        `pub mod Policy\npub from Policy use *\n`,
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "specs", "Policy.antt"),
+        `pub data Eq (A : Type 0) (x : A) : A → Type 0 where
+  refl : Eq A x x
+
+pub data Role : Type 0 where
+  Admin  : Role
+  Viewer : Role
+
+pub data Decision : Type 0 where
+  Allow : Decision
+  Deny  : Decision
+`,
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "src", "Lib.antt"),
+        `pub mod Checker\npub from Checker use *\n`,
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "src", "Checker.antt"),
+        `from rbac_demo_specs use Admin, Allow, Decision, Deny, Eq, Role, Viewer, refl
+
+unfoldable pub check_role : Role → Decision
+check_role Admin  = Allow
+check_role Viewer = Deny
+
+pub spec_admin : Eq Decision (check_role Admin) Allow
+unfolding check_role
+spec_admin = refl
+
+pub spec_viewer : Eq Decision (check_role Viewer) Deny
+unfolding check_role
+spec_viewer = refl
+`,
+        "utf8"
+      );
+
+      const report = await runSpecMutationSuiteAsync(config, dir);
+      expect(report.baselinePassed).toBe(true);
+      expect(report.status).toBe("STRONG_SPEC");
+      expect(report.passed).toBe(true);
+      expect(report.totalMutants).toBe(2);
+      expect(report.killed).toBe(2);
+      expect(report.survived).toBe(0);
+      expect(report.mutationScore).toBe(1);
+      expect(
+        report.results.some(
+          (r) =>
+            r.operator === "antt_constructor_swap" &&
+            r.mutatedLine === "check_role Admin  = Deny"
+        )
+      ).toBe(true);
+      expect(
+        report.results.some(
+          (r) =>
+            r.operator === "antt_constructor_swap" &&
+            r.mutatedLine === "check_role Viewer = Allow"
+        )
+      ).toBe(true);
+    }
+  );
+
+  test.skipIf(skipLiveAnttInCi)(
+    "LIVE AnTT: 0-mutant crate returns NO_MUTANTS (passed: false) and marks receipt mutation coverage inconclusive",
+    async () => {
+      const config = loadConfig();
+      const dir = makeTempDir();
+      writeFileSync(
+        join(dir, "antt-project.json"),
+        JSON.stringify({ name: "types_only", src: "." }),
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "Lib.antt"),
+        `-- Only data types, zero mutable implementation equations
+pub data Unit : Type 0 where
+  tt : Unit
+`,
+        "utf8"
+      );
+
+      const syncReport = runSpecMutationSuite(config, dir);
+      expect(syncReport.baselinePassed).toBe(true);
+      expect(syncReport.totalMutants).toBe(0);
+      expect(syncReport.status).toBe("NO_MUTANTS");
+      expect(syncReport.passed).toBe(false);
+      expect(syncReport.mutationScore).toBeNull();
+
+      const asyncReport = await runSpecMutationSuiteAsync(config, dir);
+      expect(asyncReport.status).toBe("NO_MUTANTS");
+      expect(asyncReport.passed).toBe(false);
+
+      const md = formatMutationMarkdown(asyncReport);
+      expect(md).toContain("`NO_MUTANTS`");
+      expect(md).not.toContain("STRONG_SPEC");
+
+      const receiptSync = verifyCrateAndBuildReceipt(config, dir, {
+        requireSpecLock: false,
+        runMutationChecks: true,
+      });
+      expect(receiptSync.mutationCoverage?.status).toBe("NO_MUTANTS");
+      expect(receiptSync.mutationCoverage?.passed).toBe(false);
+      expect(
+        receiptSync.tcbSurface.some((t) => t.category === "mutation_inconclusive")
+      ).toBe(true);
+      expect(receiptSync.overallVerdict).toBe("VERIFIED_WITH_TCB_NOTES");
+
+      const receiptAsync = await verifyCrateAndBuildReceiptAsync(config, dir, {
+        requireSpecLock: false,
+        runMutationChecks: true,
+      });
+      expect(receiptAsync.mutationCoverage?.status).toBe("NO_MUTANTS");
+      expect(receiptAsync.mutationCoverage?.passed).toBe(false);
+      expect(
+        receiptAsync.tcbSurface.some(
+          (t) => t.category === "mutation_inconclusive"
+        )
+      ).toBe(true);
+      expect(receiptAsync.overallVerdict).toBe("VERIFIED_WITH_TCB_NOTES");
+
+      const receiptMd = formatReceiptMarkdown(receiptAsync);
+      expect(receiptMd).toContain("NO_MUTANTS");
+      expect(receiptMd).toContain("INCONCLUSIVE");
     }
   );
 });

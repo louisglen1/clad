@@ -79,6 +79,27 @@ export function createProvider(
   }
 }
 
+export function hasApiKeyForRole(
+  config: HarnessConfig,
+  role: SubagentRole
+): boolean {
+  const { provider } = parseRoleModelSpec(
+    config.roleModels[role],
+    config.llmProvider,
+    config.llmModel
+  );
+  switch (provider) {
+    case "anthropic":
+      return Boolean(config.anthropicApiKey);
+    case "openai":
+      return Boolean(config.openaiApiKey);
+    case "gemini":
+      return Boolean(config.geminiApiKey);
+    case "mock":
+      return true;
+  }
+}
+
 export function createProviderForRole(
   config: HarnessConfig,
   role: SubagentRole

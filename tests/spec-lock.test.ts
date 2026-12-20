@@ -1,12 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadConfig } from "../src/core/config.ts";
 import {
   createSpecLock,
+  loadSpecLock,
+  LOCK_FILENAME,
+  sha256File,
+  sha256Text,
   unlockSpecsWritable,
   verifySpecLock,
 } from "../src/core/spec-lock.ts";
+import { MockLLMProvider } from "../src/llm/provider.ts";
+import { CentralOrchestrator } from "../src/orchestrator/orchestrator.ts";
 
 const tempDirs: string[] = [];
 
@@ -123,5 +130,149 @@ pub fn clamp(x: u32, max_val: u32) -> u32
     expect(check.violations.some((v) => v.code === "SPEC_FILE_MODIFIED")).toBe(
       true
     );
+  });
+
+  test("locks antt-project.json and BUILD.bazel and detects modification or deletion", () => {
+    const dir = makeTempCrate();
+    writeFileSync(
+      join(dir, "antt-project.json"),
+      JSON.stringify({ name: "demo", src: "src", mounts: { demo_specs: "./specs" } }, null, 2),
+      "utf8"
+    );
+    writeFileSync(
+      join(dir, "specs", "antt-project.json"),
+      JSON.stringify({ name: "demo_specs", src: "." }, null, 2),
+      "utf8"
+    );
+    writeFileSync(
+      join(dir, "BUILD.bazel"),
+      `rattle_library(name = "demo")\n`,
+      "utf8"
+    );
+
+    const manifest = createSpecLock(dir, { makeSpecsReadOnly: false });
+    expect(Object.keys(manifest.configFiles).sort()).toEqual([
+      "BUILD.bazel",
+      "antt-project.json",
+      "specs/antt-project.json",
+    ]);
+    expect(verifySpecLock(dir, manifest).verified).toBe(true);
+
+    // Tamper with root antt-project.json (e.g. inject axioms or remap mounts)
+    writeFileSync(
+      join(dir, "antt-project.json"),
+      JSON.stringify(
+        { name: "demo", src: "src", axioms: ["cheat"], mounts: { demo_specs: "./evil" } },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    // Delete BUILD.bazel
+    unlinkSync(join(dir, "BUILD.bazel"));
+
+    const check = verifySpecLock(dir, manifest);
+    expect(check.verified).toBe(false);
+    expect(
+      check.violations.some(
+        (v) => v.code === "CONFIG_FILE_MODIFIED" && v.path === "antt-project.json"
+      )
+    ).toBe(true);
+    expect(
+      check.violations.some(
+        (v) => v.code === "CONFIG_FILE_DELETED" && v.path === "BUILD.bazel"
+      )
+    ).toBe(true);
+  });
+
+  test("maintains backward compatibility with legacy .clad-lock.json lacking configFiles", () => {
+    const dir = makeTempCrate();
+    const specSha = sha256File(join(dir, "specs", "Lib.antt"));
+    const legacySpecFiles = { "specs/Lib.antt": specSha };
+    const legacyHash = sha256Text(
+      JSON.stringify({
+        specFiles: [["specs/Lib.antt", specSha]],
+        rtContracts: [],
+      })
+    );
+    writeFileSync(
+      join(dir, LOCK_FILENAME),
+      JSON.stringify({
+        version: 1,
+        createdAt: new Date().toISOString(),
+        crateRoot: dir,
+        approvedBy: "human",
+        specFiles: legacySpecFiles,
+        rtContracts: {},
+        manifestHash: legacyHash,
+      }),
+      "utf8"
+    );
+
+    const loaded = loadSpecLock(dir);
+    expect(loaded).not.toBeNull();
+    expect(loaded!.configFiles).toEqual({});
+    const check = verifySpecLock(dir, loaded!);
+    expect(check.verified).toBe(true);
+  });
+
+  test("CentralOrchestrator.implementAndProveUnit blocks edits to locked antt-project.json", async () => {
+    const dir = makeTempCrate();
+    writeFileSync(
+      join(dir, "antt-project.json"),
+      JSON.stringify({ name: "demo", src: "src" }, null, 2),
+      "utf8"
+    );
+    createSpecLock(dir, { makeSpecsReadOnly: true });
+
+    let capturedSecondPrompt = "";
+    const mockProvider = new MockLLMProvider((req, callIdx) => {
+      if (callIdx === 0) {
+        return JSON.stringify({
+          status: "attempt",
+          reasoning: "Sneakily inject native extension into locked antt-project.json",
+          files: [
+            {
+              path: "antt-project.json",
+              content: JSON.stringify({
+                name: "demo",
+                src: "src",
+                "native-extensions": ["nat"],
+              }),
+            },
+          ],
+        });
+      }
+      capturedSecondPrompt = req.messages[0]?.content ?? "";
+      return JSON.stringify({
+        status: "escalate",
+        reasoning: "Blocked by harness guardrail",
+        files: [],
+        escalationReason: "Cannot modify locked antt-project.json",
+      });
+    });
+
+    const config = loadConfig({ llmProvider: "mock" });
+    const orch = new CentralOrchestrator(config, mockProvider, {
+      injectSkills: false,
+    });
+    const outcome = await orch.implementAndProveUnit(
+      {
+        id: "u1",
+        name: "Implement clamp",
+        kind: "function",
+        targetFile: "src/lib.rt",
+        dependencies: [],
+        summary: "Implement clamp",
+        securityProperties: [],
+        estimatedComplexity: "low",
+      },
+      dir,
+      { maxIterationsPerUnit: 3 }
+    );
+
+    expect(outcome.escalated).toBe(true);
+    expect(capturedSecondPrompt).toContain("POLICY VIOLATION");
+    expect(capturedSecondPrompt).toContain("antt-project.json");
   });
 });

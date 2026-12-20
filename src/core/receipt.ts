@@ -163,6 +163,13 @@ export function verifyCrateAndBuildReceipt(
     mutationCoverage = runSpecMutationSuite(config, absRoot, {
       maxMutants: options.maxMutants,
     });
+    if (mutationCoverage.status === "NO_MUTANTS") {
+      tcbItems.push({
+        category: "mutation_inconclusive",
+        detail:
+          "Spec Mutation Testing generated 0 candidate implementation mutants (NO_MUTANTS / INCONCLUSIVE); contract strength was not measured.",
+      });
+    }
   }
 
   const securityReview = options.securityReview ?? null;
@@ -181,7 +188,11 @@ export function verifyCrateAndBuildReceipt(
     (securityReview !== null && !securityReview.passed)
   ) {
     overallVerdict = "FAILED";
-  } else if (mutationCoverage !== null && mutationCoverage.survived > 0) {
+  } else if (
+    mutationCoverage !== null &&
+    (mutationCoverage.survived > 0 ||
+      mutationCoverage.status === "WEAK_SPEC_DETECTED")
+  ) {
     overallVerdict = "WEAK_SPEC";
   } else if (tcbItems.length > 0) {
     overallVerdict = "VERIFIED_WITH_TCB_NOTES";
@@ -260,17 +271,30 @@ export async function verifyCrateAndBuildReceiptAsync(
     concurrency: options.concurrency,
   });
 
+  const tcbSurface = [...base.tcbSurface];
+  if (mutationCoverage.status === "NO_MUTANTS") {
+    tcbSurface.push({
+      category: "mutation_inconclusive",
+      detail:
+        "Spec Mutation Testing generated 0 candidate implementation mutants (NO_MUTANTS / INCONCLUSIVE); contract strength was not measured.",
+    });
+  }
+
   let overallVerdict = base.overallVerdict;
   if (
-    mutationCoverage.survived > 0 &&
+    (mutationCoverage.survived > 0 ||
+      mutationCoverage.status === "WEAK_SPEC_DETECTED") &&
     overallVerdict !== "FAILED" &&
     overallVerdict !== "BLOCKED"
   ) {
     overallVerdict = "WEAK_SPEC";
+  } else if (overallVerdict === "VERIFIED" && tcbSurface.length > 0) {
+    overallVerdict = "VERIFIED_WITH_TCB_NOTES";
   }
 
   return {
     ...base,
+    tcbSurface,
     mutationCoverage,
     overallVerdict,
   };
@@ -328,9 +352,15 @@ export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
     lines.push(
       ``,
       `## 3. Spec Mutation Coverage (Contract Strength)`,
+      `- **Status:** \`${mc.status}\``,
       `- **Mutation Score:** **${pct}** (${mc.killed} killed / ${mc.totalMutants} total, ${mc.survived} survived)`,
       `- **Passed:** ${mc.passed}`
     );
+    if (mc.status === "NO_MUTANTS") {
+      lines.push(
+        `- **INCONCLUSIVE:** 0 candidate implementation mutants were generated; contract strength was not measured.`
+      );
+    }
     for (const m of mc.results.filter((r) => r.status === "survived")) {
       lines.push(
         `- **WEAK CONTRACT [${m.id} / ${m.operator}]** \`${m.file}:${m.line}\`: \`${m.originalLine}\` → \`${m.mutatedLine}\` still passed verification!`

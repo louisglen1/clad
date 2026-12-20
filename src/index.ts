@@ -5,6 +5,7 @@ export * from "./core/spec-lock.ts";
 export * from "./core/toolchain.ts";
 export * from "./core/mutation.ts";
 export * from "./core/migrate.ts";
+export * from "./core/init.ts";
 export * from "./core/receipt.ts";
 export * from "./llm/provider.ts";
 export * from "./llm/anthropic.ts";

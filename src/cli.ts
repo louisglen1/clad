@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { loadConfig } from "./core/config.ts";
+import { initAnTTCrate } from "./core/init.ts";
 import {
   analyzeRustSource,
   bootstrapRustDialectCrate,
@@ -27,6 +28,8 @@ function printHelp(): void {
 
 Usage:
   clad doctor                                    Inspect discovered Rattle/AnTT fork, skills & LLM config
+  clad init <dir> [--name <name>] [--bazel] [--json]
+                                                 Scaffold a canonical, immediately verifiable AnTT crate layout
   clad run "<objective>" --dir <crateDir> [--yes] [--mutate] [--max-iter N] [--max-mutants N] [--out <file>] [--json]
                                                  Run full verified pipeline: Plan -> Spec -> Human Lock -> Prove -> Review -> Receipt
   clad migrate <file.rs> [--dir <outDir>] [--bootstrap] [--yes] [--mutate] [--json]
@@ -114,6 +117,26 @@ async function main(): Promise<void> {
     case "doctor": {
       const status = inspectToolchain(config);
       console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+
+    case "init": {
+      const rest = args.slice(1);
+      const crateName = getFlagValue(rest, "--name");
+      const includeBazel = rest.includes("--bazel");
+      const asJson = rest.includes("--json");
+      const positional = collectPositionalArgs(rest, new Set(["--name"]));
+      const crateDir = positional[0];
+      if (!crateDir) {
+        console.error("Usage: clad init <dir> [--name <name>] [--bazel] [--json]");
+        process.exit(1);
+      }
+      const res = initAnTTCrate(crateDir, crateName, { includeBazel });
+      console.log(
+        asJson
+          ? JSON.stringify(res, null, 2)
+          : `${res.layoutGuidance}\nFiles written: ${res.filesWritten.join(", ")}`
+      );
       return;
     }
 

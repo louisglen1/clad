@@ -20,6 +20,7 @@ import type {
   MutantOperator,
   MutantResult,
   MutationReport,
+  MutationStatus,
 } from "./types.ts";
 
 export interface CandidateMutant {
@@ -63,18 +64,38 @@ function walkFiles(dir: string): string[] {
   return out.sort();
 }
 
+function countTopLevelArrows(typeExpr: string): number {
+  let depth = 0;
+  let count = 0;
+  for (let i = 0; i < typeExpr.length; i++) {
+    const ch = typeExpr[i]!;
+    if (ch === "(" || ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === ")" || ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      if (ch === "→") {
+        count++;
+      } else if (ch === "-" && typeExpr[i + 1] === ">") {
+        count++;
+        i++;
+      }
+    }
+  }
+  return count;
+}
+
 function parseAnttDataConstructors(source: string): Map<string, string[]> {
-  const byType = new Map<string, string[]>();
+  const byTypeAndArity = new Map<string, Set<string>>();
   const lines = source.split("\n");
   let currentType: string | null = null;
 
   for (const line of lines) {
     const dataHeader = line.match(
-      /^data\s+([A-Za-z_][A-Za-z0-9_]*)\b.*\bwhere\b/
+      /^(?:pub(?:\([^)]*\))?\s+)?data\s+(\S+)(?:\s+.*)?\bwhere\b/
     );
     if (dataHeader) {
       currentType = dataHeader[1]!;
-      byType.set(currentType, []);
       continue;
     }
     if (currentType) {
@@ -82,14 +103,148 @@ function parseAnttDataConstructors(source: string): Map<string, string[]> {
         currentType = null;
         continue;
       }
-      const ctorMatch = line.match(/^\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:/);
+      const ctorMatch = line.match(
+        /^\s+(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$/
+      );
       if (ctorMatch) {
-        byType.get(currentType)!.push(ctorMatch[1]!);
+        const ctorName = ctorMatch[1]!;
+        const arity = countTopLevelArrows(ctorMatch[2]!.trim());
+        const key = `${currentType}#${arity}`;
+        let group = byTypeAndArity.get(key);
+        if (!group) {
+          group = new Set<string>();
+          byTypeAndArity.set(key, group);
+        }
+        group.add(ctorName);
       }
     }
   }
 
-  return byType;
+  const out = new Map<string, string[]>();
+  for (const [key, set] of byTypeAndArity.entries()) {
+    out.set(key, Array.from(set));
+  }
+  return out;
+}
+
+function buildCrateAnttSiblingMap(allFiles: string[]): Map<string, string> {
+  const merged = new Map<string, Set<string>>();
+  for (const fullPath of allFiles) {
+    if (!fullPath.endsWith(".antt")) continue;
+    const source = readFileSync(fullPath, "utf8");
+    const groups = parseAnttDataConstructors(source);
+    for (const [key, ctors] of groups.entries()) {
+      let set = merged.get(key);
+      if (!set) {
+        set = new Set<string>();
+        merged.set(key, set);
+      }
+      for (const ctor of ctors) {
+        set.add(ctor);
+      }
+    }
+  }
+
+  const siblingMap = new Map<string, string>();
+  for (const set of merged.values()) {
+    const ctors = Array.from(set);
+    if (ctors.length >= 2) {
+      for (let i = 0; i < ctors.length; i++) {
+        siblingMap.set(ctors[i]!, ctors[(i + 1) % ctors.length]!);
+      }
+    }
+  }
+  return siblingMap;
+}
+
+function collectAnttProofSymbols(lines: string[]): Set<string> {
+  const proofSymbols = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const sig = line.match(
+      /^(?:(?:unfoldable|abbrev|pub(?:\([^)]*\))?)\s+)*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:\{[^}]*\}\s*)*:(.*)$/
+    );
+    if (!sig) continue;
+    const sym = sig[1]!;
+    let fullType = sig[2]!;
+    let j = i + 1;
+    while (j < lines.length) {
+      const next = lines[j]!;
+      if (/^\s+\S/.test(next) && !/^\s*--/.test(next)) {
+        fullType += " " + next.trim();
+        j++;
+      } else {
+        break;
+      }
+    }
+    if (
+      fullType.includes("≡") ||
+      fullType.includes("≢") ||
+      fullType.includes("⊥") ||
+      /\bEq\b/.test(fullType)
+    ) {
+      proofSymbols.add(sym);
+    }
+  }
+  return proofSymbols;
+}
+
+function splitAnttEquation(
+  line: string
+): { fnName: string; lhsPrefix: string; rhs: string } | null {
+  if (!line || /^\s/.test(line)) return null;
+  const trimmed = line.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("--") ||
+    /^(?:from|use|pub|data|record|abbrev|unfoldable|mod|infix[lr]?|unfolding|axiom)\b/.test(
+      trimmed
+    )
+  ) {
+    return null;
+  }
+
+  let depth = 0;
+  let eqIdx = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === "(" || ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === ")" || ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      if (ch === ":") {
+        return null;
+      }
+      if (ch === "=") {
+        const prev = i > 0 ? line[i - 1] : "";
+        const next = i + 1 < line.length ? line[i + 1] : "";
+        if (
+          prev !== ":" &&
+          prev !== "!" &&
+          prev !== "<" &&
+          prev !== ">" &&
+          next !== "=" &&
+          next !== ">"
+        ) {
+          eqIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  if (eqIdx <= 0) return null;
+  const lhs = line.slice(0, eqIdx).trim();
+  const rhs = line.slice(eqIdx + 1);
+  if (!lhs || !rhs.trim()) return null;
+
+  const firstTok = lhs.split(/\s+/)[0] ?? "";
+  return {
+    fnName: firstTok,
+    lhsPrefix: line.slice(0, eqIdx + 1),
+    rhs,
+  };
 }
 
 /**
@@ -106,7 +261,11 @@ export function generateCandidateMutants(
   const candidates: CandidateMutant[] = [];
   let seq = 1;
 
-  for (const fullPath of walkFiles(absRoot)) {
+  const allFiles = walkFiles(absRoot);
+  // Scan ALL .antt files in the crate (including specs/) for cross-file data constructors
+  const siblingMap = buildCrateAnttSiblingMap(allFiles);
+
+  for (const fullPath of allFiles) {
     const rel = relative(absRoot, fullPath);
     if (options.onlyPathPrefix && !rel.startsWith(options.onlyPathPrefix)) {
       continue;
@@ -130,94 +289,68 @@ export function generateCandidateMutants(
     const lines = source.split("\n");
 
     if (isAntt) {
-      const ctorGroups = parseAnttDataConstructors(source);
-      const siblingMap = new Map<string, string>();
-      for (const ctors of ctorGroups.values()) {
-        if (ctors.length >= 2) {
-          for (let i = 0; i < ctors.length; i++) {
-            siblingMap.set(ctors[i]!, ctors[(i + 1) % ctors.length]!);
-          }
-        }
-      }
-
-      const proofSymbols = new Set<string>();
-      for (const line of lines) {
-        const sig = line.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$/);
-        if (sig && (sig[2]!.includes("≡") || sig[2]!.includes("⊥"))) {
-          proofSymbols.add(sig[1]!);
-        }
-      }
+      const proofSymbols = collectAnttProofSymbols(lines);
 
       for (let i = 0; i < lines.length; i++) {
         if (candidates.length >= maxMutants) break;
         const line = lines[i]!;
-        const trimmed = line.trim();
-        if (
-          !trimmed ||
-          trimmed.startsWith("--") ||
-          trimmed.startsWith("from ") ||
-          trimmed.startsWith("use ")
-        ) {
-          continue;
-        }
-        const eqMatch = line.match(
-          /^([A-Za-z_][A-Za-z0-9_-]*)\s+([^=:]+)=\s*(.+)$/
-        );
-        if (!eqMatch) continue;
-        const fnName = eqMatch[1]!;
-        const rhs = eqMatch[3]!.trim();
-        if (proofSymbols.has(fnName) || rhs === "refl") continue;
+        const eq = splitAnttEquation(line);
+        if (!eq) continue;
+
+        const { fnName, lhsPrefix, rhs } = eq;
+        if (proofSymbols.has(fnName) || rhs.trim() === "refl") continue;
+
+        const seenOnLine = new Set<string>();
+        const pushAnttMutant = (
+          operator: MutantOperator,
+          mutatedRhs: string
+        ) => {
+          if (candidates.length >= maxMutants) return;
+          const mutatedLine = `${lhsPrefix}${mutatedRhs}`;
+          if (mutatedLine !== line && !seenOnLine.has(mutatedLine)) {
+            seenOnLine.add(mutatedLine);
+            candidates.push({
+              id: `M${seq++}`,
+              relFile: rel,
+              line: i + 1,
+              operator,
+              originalLine: line,
+              mutatedLine,
+            });
+          }
+        };
 
         for (const [ctor, alt] of siblingMap.entries()) {
           const re = new RegExp(`\\b${ctor}\\b`);
           if (re.test(rhs)) {
-            const mutatedRhs = rhs.replace(re, alt);
-            const mutatedLine = line.replace(rhs, mutatedRhs);
-            if (mutatedLine !== line) {
-              candidates.push({
-                id: `M${seq++}`,
-                relFile: rel,
-                line: i + 1,
-                operator: "antt_constructor_swap",
-                originalLine: line,
-                mutatedLine,
-              });
-              break;
-            }
+            pushAnttMutant("antt_constructor_swap", rhs.replace(re, alt));
+            break;
           }
         }
 
         if (candidates.length < maxMutants) {
           if (rhs.includes(" + ")) {
-            candidates.push({
-              id: `M${seq++}`,
-              relFile: rel,
-              line: i + 1,
-              operator: "antt_op_flip",
-              originalLine: line,
-              mutatedLine: line.replace(" + ", " - "),
-            });
+            pushAnttMutant("antt_op_flip", rhs.replace(" + ", " - "));
+          } else if (rhs.includes(" - ")) {
+            pushAnttMutant("antt_op_flip", rhs.replace(" - ", " + "));
           } else if (rhs.includes(" * ")) {
-            candidates.push({
-              id: `M${seq++}`,
-              relFile: rel,
-              line: i + 1,
-              operator: "antt_op_flip",
-              originalLine: line,
-              mutatedLine: line.replace(" * ", " + "),
-            });
+            pushAnttMutant("antt_op_flip", rhs.replace(" * ", " + "));
+          }
+        }
+
+        if (candidates.length < maxMutants) {
+          if (/\btrue\b/.test(rhs)) {
+            pushAnttMutant("boolean_flip", rhs.replace(/\btrue\b/, "false"));
+          } else if (/\bfalse\b/.test(rhs)) {
+            pushAnttMutant("boolean_flip", rhs.replace(/\bfalse\b/, "true"));
           }
         }
 
         if (candidates.length < maxMutants && /\bzero\b/.test(rhs)) {
-          candidates.push({
-            id: `M${seq++}`,
-            relFile: rel,
-            line: i + 1,
-            operator: "antt_nat_perturb",
-            originalLine: line,
-            mutatedLine: line.replace(/\bzero\b/, "(suc zero)"),
-          });
+          pushAnttMutant(
+            "antt_nat_perturb",
+            rhs.replace(/\bzero\b/, "(suc zero)")
+          );
         }
       }
     }
@@ -507,15 +640,29 @@ function summarizeReport(
   const totalMutants = results.length;
   const mutationScore = totalMutants > 0 ? killed / totalMutants : null;
 
+  let status: MutationStatus;
+  let passed: boolean;
+  if (totalMutants === 0) {
+    status = "NO_MUTANTS";
+    passed = false;
+  } else if (survived === 0 && errors === 0) {
+    status = "STRONG_SPEC";
+    passed = true;
+  } else {
+    status = "WEAK_SPEC_DETECTED";
+    passed = false;
+  }
+
   return {
     crateDir: absRoot,
     baselinePassed: true,
+    status,
     totalMutants,
     killed,
     survived,
     errors,
     mutationScore,
-    passed: survived === 0 && errors === 0,
+    passed,
     results,
   };
 }
@@ -533,6 +680,7 @@ export function runSpecMutationSuite(
     return {
       crateDir: absRoot,
       baselinePassed: false,
+      status: "BASELINE_FAILED",
       totalMutants: 0,
       killed: 0,
       survived: 0,
@@ -599,6 +747,7 @@ export async function runSpecMutationSuiteAsync(
     return {
       crateDir: absRoot,
       baselinePassed: false,
+      status: "BASELINE_FAILED",
       totalMutants: 0,
       killed: 0,
       survived: 0,
@@ -674,8 +823,20 @@ export function formatMutationMarkdown(report: MutationReport): string {
     `- **Crate:** \`${report.crateDir}\``,
     `- **Baseline verified:** ${report.baselinePassed}`,
     `- **Contract Coverage (Mutation Score):** **${pct}** (${report.killed} killed / ${report.totalMutants} total, ${report.survived} survived, ${report.errors} errors)`,
-    `- **Status:** \`${report.passed ? "STRONG_SPEC" : "WEAK_SPEC_DETECTED"}\``,
+    `- **Status:** \`${report.status}\``,
   ];
+
+  if (report.status === "NO_MUTANTS") {
+    lines.push(
+      ``,
+      `> **INCONCLUSIVE:** 0 candidate implementation mutants were generated; contract strength was not measured.`
+    );
+  } else if (report.status === "BASELINE_FAILED") {
+    lines.push(
+      ``,
+      `> **BASELINE FAILED:** Crate failed verification before mutation testing could run.`
+    );
+  }
 
   const survivors = report.results.filter((r) => r.status === "survived");
   if (survivors.length > 0) {

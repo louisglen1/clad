@@ -6,6 +6,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { loadConfig, type HarnessConfig } from "../core/config.ts";
+import { initAnTTCrate } from "../core/init.ts";
 import {
   analyzeRustSource,
   bootstrapRustDialectCrate,
@@ -18,14 +19,80 @@ import {
   formatReceiptMarkdown,
   verifyCrateAndBuildReceiptAsync,
 } from "../core/receipt.ts";
+import { getForkSkill } from "../core/skills.ts";
 import {
   createSpecLock,
   loadSpecLock,
   verifySpecLock,
 } from "../core/spec-lock.ts";
-import { inspectToolchain, runAnttCheck } from "../core/toolchain.ts";
-import { createProviderForRole } from "../llm/factory.ts";
+import {
+  inspectToolchain,
+  runAnttCheck,
+  runAnttInfoJson,
+} from "../core/toolchain.ts";
+import { createProviderForRole, hasApiKeyForRole } from "../llm/factory.ts";
 import { CentralOrchestrator } from "../orchestrator/orchestrator.ts";
+import { PLANNER_SYSTEM_PROMPT } from "../orchestrator/prompts.ts";
+
+const MODULE_PLAN_JSON_SCHEMA = {
+  type: "object",
+  required: ["projectName", "objective", "rationale", "units"],
+  properties: {
+    projectName: { type: "string", minLength: 1 },
+    objective: { type: "string", minLength: 1 },
+    rationale: { type: "string", minLength: 1 },
+    units: {
+      type: "array",
+      minItems: 1,
+      description: "Ordered bottom-up: leaf specs/helpers first, callers last.",
+      items: {
+        type: "object",
+        required: ["id", "name", "kind", "targetFile", "summary"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+          name: { type: "string", minLength: 1 },
+          kind: {
+            type: "string",
+            enum: ["spec", "struct_invariant", "function", "crate"],
+          },
+          targetFile: { type: "string", minLength: 1 },
+          dependencies: {
+            type: "array",
+            items: { type: "string" },
+            default: [],
+          },
+          summary: { type: "string", minLength: 1 },
+          securityProperties: {
+            type: "array",
+            items: { type: "string" },
+            default: [],
+          },
+          estimatedComplexity: {
+            type: "string",
+            enum: ["low", "medium", "high"],
+            default: "medium",
+          },
+        },
+      },
+    },
+    systemLevelRisksToReview: {
+      type: "array",
+      items: { type: "string" },
+      default: [],
+    },
+  },
+} as const;
+
+const GetSkillArgs = z.object({
+  name: z.enum(["rattle", "antt"]),
+  maxChars: z.number().int().positive().optional(),
+});
+
+const InitCrateArgs = z.object({
+  crateDir: z.string().min(1),
+  crateName: z.string().min(1).optional(),
+  includeBazel: z.boolean().default(false),
+});
 
 const LockSpecsArgs = z.object({
   crateDir: z.string().min(1),
@@ -39,6 +106,12 @@ const CheckSpecLockArgs = z.object({
 
 const CheckAnttArgs = z.object({
   targetPath: z.string().min(1),
+  allowHoles: z.boolean().default(false),
+});
+
+const AnttInfoArgs = z.object({
+  targetSpec: z.string().min(1),
+  cwd: z.string().optional(),
 });
 
 const MutateSpecsArgs = z.object({
@@ -81,13 +154,57 @@ export function createCladMcpServer(
       {
         name: "clad_doctor",
         description:
-          "Inspect discovered Rattle/AnTT fork or prebuilt binaries, binary SHA-256 digests, loaded skills, and active verification mode.",
+          "Inspect discovered Rattle/AnTT fork or prebuilt binaries, binary SHA-256 digests, loaded skills, active verification mode, and workflow guidance.",
         inputSchema: { type: "object", properties: {} },
+      },
+      {
+        name: "clad_get_skill",
+        description:
+          "Read the discovered Rattle or AnTT SKILL.md reference guide from the configured fork.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: {
+              type: "string",
+              enum: ["rattle", "antt"],
+              description: "Which fork skill to return",
+            },
+            maxChars: {
+              type: "number",
+              description: "Optional maximum character length before truncation",
+            },
+          },
+          required: ["name"],
+        },
+      },
+      {
+        name: "clad_init_crate",
+        description:
+          "Scaffold a clean, immediately verifiable AnTT crate layout (root antt-project.json mounting ./specs, specs/antt-project.json, specs/Lib.antt, src/Lib.antt, and optional BUILD.bazel).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            crateDir: {
+              type: "string",
+              description: "Absolute path to the target crate directory",
+            },
+            crateName: {
+              type: "string",
+              description: "Optional crate identifier (defaults to directory basename)",
+            },
+            includeBazel: {
+              type: "boolean",
+              default: false,
+              description: "Whether to also generate a minimal BUILD.bazel file",
+            },
+          },
+          required: ["crateDir"],
+        },
       },
       {
         name: "clad_lock_specs",
         description:
-          "Cryptographically lock specs/*.antt and .rt contract clauses (requires/ensures/ghost) in .clad-lock.json after human sign-off to prevent spec-gaming.",
+          "Cryptographically lock specs/*.antt, project manifests (antt-project.json, BUILD.bazel), and .rt contract clauses (requires/ensures/ghost) in .clad-lock.json after human sign-off to prevent spec-gaming.",
         inputSchema: {
           type: "object",
           properties: {
@@ -101,7 +218,7 @@ export function createCladMcpServer(
       {
         name: "clad_check_spec_lock",
         description:
-          "Verify that no locked specs or .rt contracts were modified or weakened since approval.",
+          "Verify that no locked specs, project manifests, or .rt contracts were modified or weakened since approval.",
         inputSchema: {
           type: "object",
           properties: {
@@ -113,7 +230,7 @@ export function createCladMcpServer(
       {
         name: "clad_check_antt",
         description:
-          "Deterministically check an AnTT file or directory with --no-cache and return admitted/rejected/hole counts and open goals.",
+          "Deterministically check an AnTT file or directory with --no-cache and return admitted/rejected/hole counts and open goals. Supports opt-in allowHoles for iterative proof development.",
         inputSchema: {
           type: "object",
           properties: {
@@ -121,8 +238,33 @@ export function createCladMcpServer(
               type: "string",
               description: "Absolute path to a .antt file or directory",
             },
+            allowHoles: {
+              type: "boolean",
+              default: false,
+              description:
+                "Opt-in iterative proof-development mode (--allow-holes --goals). Never used by clad_verify_and_receipt.",
+            },
           },
           required: ["targetPath"],
+        },
+      },
+      {
+        name: "clad_antt_info",
+        description:
+          "Inspect types, hover info, and hole goals via `antt info --json --no-cache FILE[:LINE:COL]` without shelling out.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            targetSpec: {
+              type: "string",
+              description: "Target spec in `FILE[:LINE:COL[-LINE:COL]]` format",
+            },
+            cwd: {
+              type: "string",
+              description: "Optional working directory for project resolution",
+            },
+          },
+          required: ["targetSpec"],
         },
       },
       {
@@ -205,8 +347,53 @@ export function createCladMcpServer(
     switch (name) {
       case "clad_doctor": {
         const status = inspectToolchain(config);
+        const guidance: string[] = [];
+        if (status.skillsAvailable.length > 0) {
+          guidance.push(
+            `Call clad_get_skill({ name: "antt" }) or clad_get_skill({ name: "rattle" }) to read the discovered SKILL.md reference guides (${status.skillsAvailable.join(", ")}).`
+          );
+        }
+        guidance.push(
+          `Call clad_init_crate to scaffold a canonical AnTT crate layout (root antt-project.json mounting ./specs alongside src/).`
+        );
+        guidance.push(
+          `During proof development, use clad_check_antt({ targetPath, allowHoles: true }) and clad_antt_info; finish with clad_verify_and_receipt for strict --no-cache zero-hole verification.`
+        );
         return {
-          content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ...status, guidance }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case "clad_get_skill": {
+        const { name: skillName, maxChars } = GetSkillArgs.parse(args);
+        const skill = getForkSkill(config, skillName, maxChars);
+        if (!skill) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Skill "${skillName}" is not available. Configure a Rattle fork containing skills/${skillName}/SKILL.md (see clad_doctor).`,
+              },
+            ],
+          };
+        }
+        const header = `# Skill: ${skill.name} (${skill.path})${skill.truncated ? " [truncated]" : ""}\n\n`;
+        return {
+          content: [{ type: "text", text: `${header}${skill.content}` }],
+        };
+      }
+
+      case "clad_init_crate": {
+        const { crateDir, crateName, includeBazel } = InitCrateArgs.parse(args);
+        const result = initAnTTCrate(crateDir, crateName, { includeBazel });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };
       }
 
@@ -244,10 +431,22 @@ export function createCladMcpServer(
       }
 
       case "clad_check_antt": {
-        const { targetPath } = CheckAnttArgs.parse(args);
-        const result = runAnttCheck(config, targetPath, { noCache: true });
+        const { targetPath, allowHoles } = CheckAnttArgs.parse(args);
+        const result = runAnttCheck(config, targetPath, {
+          noCache: true,
+          allowHoles,
+        });
         return {
           isError: !result.passed,
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      }
+
+      case "clad_antt_info": {
+        const { targetSpec, cwd } = AnttInfoArgs.parse(args);
+        const result = runAnttInfoJson(config, targetSpec, { cwd });
+        return {
+          isError: !result.ok,
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };
       }
@@ -320,6 +519,20 @@ export function createCladMcpServer(
 
       case "clad_plan_module": {
         const { objective, existingContext } = PlanModuleArgs.parse(args);
+        if (!hasApiKeyForRole(config, "planner")) {
+          const fallback = {
+            mode: "host_agent_template",
+            objective,
+            existingContext: existingContext ?? "",
+            systemPrompt: PLANNER_SYSTEM_PROMPT,
+            modulePlanJsonSchema: MODULE_PLAN_JSON_SCHEMA,
+            instructions:
+              "No server-side LLM API key is configured for clad_plan_module. As the calling MCP host agent, follow systemPrompt to produce a validated bottom-up ModulePlan JSON object matching modulePlanJsonSchema (leaf specs/types first, implementations and proofs after, acyclic dependencies).",
+          };
+          return {
+            content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
+          };
+        }
         try {
           const provider = createProviderForRole(config, "planner");
           const orchestrator = new CentralOrchestrator(config, provider);

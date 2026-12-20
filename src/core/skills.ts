@@ -41,6 +41,19 @@ export function loadForkSkills(
   };
 }
 
+/**
+ * Loads a single fork skill (`rattle` or `antt`), returning the full text
+ * unless `maxChars` is explicitly specified.
+ */
+export function getForkSkill(
+  config: HarnessConfig,
+  name: "rattle" | "antt",
+  maxChars?: number
+): LoadedSkill | null {
+  const limit = maxChars ?? Number.MAX_SAFE_INTEGER;
+  return loadForkSkills(config, limit)[name];
+}
+
 export function formatSkillsForPrompt(bundle: LoadedSkillBundle): string {
   const sections: string[] = [];
   if (bundle.rattle) {

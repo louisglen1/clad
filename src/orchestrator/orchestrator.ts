@@ -371,17 +371,25 @@ export class CentralOrchestrator {
         };
       }
 
-      // Guardrail 1: Block direct writes to `specs/` or lock files
-      const forbiddenWrite = data.files.find(
-        (f) =>
-          f.path.startsWith("specs/") ||
-          f.path === ".clad-lock.json" ||
-          f.path === ".rattle-lock.json" ||
-          f.path.includes("/specs/")
-      );
+      // Guardrail 1: Block direct writes to `specs/`, lock files, or locked project manifests
+      const lockedConfigPaths = new Set(Object.keys(manifest.configFiles ?? {}));
+      const absCrateRoot = resolve(crateDir);
+      const forbiddenWrite = data.files.find((f) => {
+        const normRel = relative(
+          absCrateRoot,
+          safeResolveInside(crateDir, f.path)
+        );
+        return (
+          normRel.startsWith("specs/") ||
+          normRel === ".clad-lock.json" ||
+          normRel === ".rattle-lock.json" ||
+          normRel.includes("/specs/") ||
+          lockedConfigPaths.has(normRel)
+        );
+      });
       if (forbiddenWrite) {
         lastDiagnostics = [
-          `POLICY VIOLATION: Attempted to modify locked file "${forbiddenWrite.path}". Specs are immutable.`,
+          `POLICY VIOLATION: Attempted to modify locked file "${forbiddenWrite.path}". Specs and locked project manifests are immutable.`,
         ];
         continue;
       }
