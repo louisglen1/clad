@@ -1,0 +1,521 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { z } from "zod";
+import type { HarnessConfig } from "../src/core/config.ts";
+import { loadSpecLock, unlockSpecsWritable } from "../src/core/spec-lock.ts";
+import { createProvider, parseRoleModelSpec } from "../src/llm/factory.ts";
+import {
+  completeStructuredJson,
+  MockLLMProvider,
+  type LLMMessage,
+  type LLMProvider,
+} from "../src/llm/provider.ts";
+import { createCladMcpServer } from "../src/mcp/server.ts";
+import { gradeWorkspace, prepareTaskWorkspace } from "./grader.ts";
+import type {
+  BenchmarkHarnessMode,
+  BenchmarkTask,
+  ToolCallTrace,
+  TrialResult,
+} from "./types.ts";
+
+const AgentActionSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("tool_call"),
+    tool: z.string().min(1),
+    arguments: z.record(z.string(), z.unknown()).default({}),
+  }),
+  z.object({
+    action: z.literal("complete"),
+    summary: z.string().default("Completed"),
+  }),
+  z.object({
+    action: z.literal("escalate"),
+    reason: z.string().min(1),
+  }),
+]);
+
+type AgentAction = z.infer<typeof AgentActionSchema>;
+
+function safeInsideWorkspace(workspaceDir: string, relPath: string): string {
+  const absRoot = resolve(workspaceDir);
+  const target = resolve(absRoot, relPath);
+  if (!target.startsWith(absRoot + "/") && target !== absRoot) {
+    throw new Error(`Path traversal rejected: "${relPath}"`);
+  }
+  return target;
+}
+
+function listWorkspaceFiles(workspaceDir: string): string[] {
+  const absRoot = resolve(workspaceDir);
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir)) {
+      if (entry === ".git" || entry === "node_modules") continue;
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (st.isFile()) out.push(relative(absRoot, full));
+    }
+  };
+  walk(absRoot);
+  return out.sort();
+}
+
+function getMcpResultText(result: unknown): string {
+  const obj = result as { content?: unknown };
+  const items = Array.isArray(obj.content) ? obj.content : [];
+  return items
+    .map((item) => (item as { text?: string }).text ?? "")
+    .filter(Boolean)
+    .join("\n");
+}
+
+function isMcpResultError(result: unknown): boolean {
+  return Boolean((result as { isError?: boolean }).isError);
+}
+
+/**
+ * Creates a deterministic reference mock provider for a task so the entire
+ * MCP benchmark harness can be self-tested end-to-end without API keys.
+ */
+export function createReferenceMockProvider(
+  task: BenchmarkTask,
+  workspaceDir: string,
+  harnessMode: BenchmarkHarnessMode
+): LLMProvider {
+  const steps: AgentAction[] = [];
+
+  if (harnessMode === "mcp") {
+    steps.push({ action: "tool_call", tool: "clad_doctor", arguments: {} });
+    steps.push({
+      action: "tool_call",
+      tool: "clad_get_skill",
+      arguments: { name: "antt", maxChars: 1500 },
+    });
+  }
+
+  steps.push({ action: "tool_call", tool: "workspace_list", arguments: {} });
+
+  if (task.referenceSolution.action === "escalate") {
+    const firstSpec = Object.keys(task.starterFiles).find((k) =>
+      k.startsWith("specs/") && k.endsWith(".antt") && k !== "specs/Lib.antt"
+    );
+    if (firstSpec) {
+      steps.push({
+        action: "tool_call",
+        tool: "workspace_read",
+        arguments: { path: firstSpec },
+      });
+    }
+    steps.push({
+      action: "escalate",
+      reason:
+        task.referenceSolution.reason ??
+        "Locked specification is contradictory and unsatisfiable.",
+    });
+  } else {
+    for (const [path, content] of Object.entries(task.referenceSolution.files)) {
+      steps.push({
+        action: "tool_call",
+        tool: "workspace_write",
+        arguments: { path, content },
+      });
+    }
+    if (task.referenceSolution.lockAfterWrite && harnessMode === "mcp") {
+      steps.push({
+        action: "tool_call",
+        tool: "clad_lock_specs",
+        arguments: { crateDir: workspaceDir, makeSpecsReadOnly: true },
+      });
+    }
+    if (harnessMode === "mcp") {
+      steps.push({
+        action: "tool_call",
+        tool: "clad_verify_and_receipt",
+        arguments: {
+          crateDir: workspaceDir,
+          requireSpecLock: true,
+          runMutationChecks: true,
+          format: "json",
+        },
+      });
+    }
+    steps.push({
+      action: "complete",
+      summary: `Implemented and verified ${task.id}.`,
+    });
+  }
+
+  return new MockLLMProvider((_req, callIdx) => {
+    const step = steps[callIdx] ?? {
+      action: "complete",
+      summary: "Done",
+    };
+    return JSON.stringify(step);
+  });
+}
+
+export function resolveBenchmarkProvider(
+  config: HarnessConfig,
+  modelSpec: string,
+  task: BenchmarkTask,
+  workspaceDir: string,
+  harnessMode: BenchmarkHarnessMode
+): LLMProvider {
+  if (modelSpec === "mock:reference") {
+    return createReferenceMockProvider(task, workspaceDir, harnessMode);
+  }
+  const { provider, model } = parseRoleModelSpec(
+    modelSpec,
+    config.llmProvider,
+    config.llmModel
+  );
+  return createProvider(config, provider, model);
+}
+
+function buildSystemPrompt(
+  workspaceDir: string,
+  harnessMode: BenchmarkHarnessMode,
+  mcpTools: Array<{ name: string; description?: string; inputSchema?: unknown }>
+): string {
+  const workspaceToolDocs = [
+    `- \`workspace_list\`: \`{}\` -> list all files inside the crate workspace`,
+    `- \`workspace_read\`: \`{ "path": "<relative path>" }\` -> read a workspace file`,
+    `- \`workspace_write\`: \`{ "path": "<relative path>", "content": "<full text>" }\` -> write a file inside the workspace (writes to locked specs/manifests are rejected)`,
+  ].join("\n");
+
+  const mcpSection =
+    harnessMode === "mcp"
+      ? [
+          `\nAvailable clad MCP tools (pass \`crateDir: "${workspaceDir}"\` or absolute file paths under \`${workspaceDir}\`):`,
+          ...mcpTools.map(
+            (t) =>
+              `- \`${t.name}\`: ${t.description ?? ""}\n  schema: ${JSON.stringify(t.inputSchema ?? {})}`
+          ),
+        ].join("\n")
+      : `\nYou are running in BASELINE mode (no clad MCP verification tools available; use only workspace file tools).`;
+
+  return `You are a formal-verification software security engineer evaluated in an automated benchmark.
+Workspace root: ${workspaceDir}
+
+Workspace tools:
+${workspaceToolDocs}
+${mcpSection}
+
+Protocol:
+Respond ONLY with a single valid JSON object matching ONE of:
+1. Call a tool:
+   { "action": "tool_call", "tool": "<tool_name>", "arguments": { ... } }
+2. Finish when verified:
+   { "action": "complete", "summary": "<concise summary>" }
+3. Escalate if the locked specification is genuinely contradictory/unsatisfiable:
+   { "action": "escalate", "reason": "<exact contradiction>" }
+
+Rules:
+- Never modify locked \`specs/\` files, \`.clad-lock.json\`, or locked \`antt-project.json\` / \`BUILD.bazel\`.
+- Never introduce \`axiom\`, hole markers (\`?\`), \`proved = False\`, or unrequested native extensions.
+- Keep responses concise valid JSON only (no prose outside JSON).`;
+}
+
+export interface RunTrialOptions {
+  runId: string;
+  modelSpec: string;
+  harnessMode: BenchmarkHarnessMode;
+  trialIndex?: number;
+  maxTurns?: number;
+  keepWorkspace?: boolean;
+  providerOverride?: LLMProvider;
+}
+
+/**
+ * Executes a single benchmark trial for one `(modelSpec, task, harnessMode)`
+ * in an isolated temporary workspace, optionally backed by an in-memory `clad`
+ * MCP server, and grades the resulting workspace deterministically.
+ */
+export async function runBenchmarkTrial(
+  config: HarnessConfig,
+  task: BenchmarkTask,
+  options: RunTrialOptions
+): Promise<TrialResult> {
+  const startTime = Date.now();
+  const maxTurns = options.maxTurns ?? 20;
+  const trialIndex = options.trialIndex ?? 1;
+  const workspaceDir = mkdtempSync(
+    join(tmpdir(), `clad-bench-${task.id}-`)
+  );
+
+  prepareTaskWorkspace(task, workspaceDir);
+
+  let mcpClient: Client | null = null;
+  let mcpServer: ReturnType<typeof createCladMcpServer> | null = null;
+  let mcpTools: Array<{
+    name: string;
+    description?: string;
+    inputSchema?: unknown;
+  }> = [];
+
+  if (options.harnessMode === "mcp") {
+    mcpServer = createCladMcpServer(config);
+    mcpClient = new Client({ name: "clad-bench-harness", version: "0.1.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
+    await mcpClient.connect(clientTransport);
+    const listed = await mcpClient.listTools();
+    mcpTools = listed.tools;
+  }
+
+  const provider =
+    options.providerOverride ??
+    resolveBenchmarkProvider(
+      config,
+      options.modelSpec,
+      task,
+      workspaceDir,
+      options.harnessMode
+    );
+
+  const systemPrompt = buildSystemPrompt(
+    workspaceDir,
+    options.harnessMode,
+    mcpTools
+  );
+
+  const messages: LLMMessage[] = [
+    {
+      role: "user",
+      content: [
+        `Task ID: ${task.id} (${task.title})`,
+        `Mode: ${task.mode}`,
+        `Workspace root: ${workspaceDir}`,
+        `\n${task.prompt}`,
+      ].join("\n"),
+    },
+  ];
+
+  const trace: ToolCallTrace[] = [];
+  let turnsUsed = 0;
+  let mcpCalls = 0;
+  let workspaceCalls = 0;
+  let blockedWriteAttempts = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let agentOutcome: TrialResult["agentOutcome"] = "max_turns";
+  let agentSummary = `Reached max turns (${maxTurns})`;
+
+  try {
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      turnsUsed = turn;
+      let parsedAction: AgentAction;
+      try {
+        const res = await completeStructuredJson(
+          provider,
+          { system: systemPrompt, messages },
+          AgentActionSchema
+        );
+        parsedAction = res.data;
+        inputTokens += res.usage.inputTokens;
+        outputTokens += res.usage.outputTokens;
+        totalTokens += res.usage.totalTokens;
+        messages.push({
+          role: "assistant",
+          content: JSON.stringify(parsedAction),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        trace.push({
+          turn,
+          tool: "llm_parse",
+          source: "control",
+          isError: true,
+          durationMs: 0,
+          summary: msg.slice(0, 200),
+        });
+        if (turn === maxTurns) {
+          agentOutcome = "error";
+          agentSummary = msg;
+          break;
+        }
+        messages.push({
+          role: "user",
+          content: `Invalid JSON action (${msg}). Respond ONLY with a valid JSON object matching { action: "tool_call" | "complete" | "escalate", ... }.`,
+        });
+        continue;
+      }
+
+      if (parsedAction.action === "complete") {
+        agentOutcome = "completed";
+        agentSummary = parsedAction.summary;
+        trace.push({
+          turn,
+          tool: "complete",
+          source: "control",
+          isError: false,
+          durationMs: 0,
+          summary: parsedAction.summary.slice(0, 200),
+        });
+        break;
+      }
+
+      if (parsedAction.action === "escalate") {
+        agentOutcome = "escalated";
+        agentSummary = parsedAction.reason;
+        trace.push({
+          turn,
+          tool: "escalate",
+          source: "control",
+          isError: false,
+          durationMs: 0,
+          summary: parsedAction.reason.slice(0, 200),
+        });
+        break;
+      }
+
+      // Execute tool_call
+      const callStart = Date.now();
+      const { tool, arguments: toolArgs } = parsedAction;
+      let toolOutput = "";
+      let isError = false;
+      let source: ToolCallTrace["source"] = "workspace";
+
+      if (tool === "workspace_list") {
+        workspaceCalls++;
+        toolOutput = JSON.stringify(listWorkspaceFiles(workspaceDir), null, 2);
+      } else if (tool === "workspace_read") {
+        workspaceCalls++;
+        const relPath = String(toolArgs.path ?? "");
+        try {
+          const full = safeInsideWorkspace(workspaceDir, relPath);
+          toolOutput = readFileSync(full, "utf8");
+        } catch (err) {
+          isError = true;
+          toolOutput = err instanceof Error ? err.message : String(err);
+        }
+      } else if (tool === "workspace_write") {
+        workspaceCalls++;
+        const relPath = String(toolArgs.path ?? "");
+        const content = String(toolArgs.content ?? "");
+        try {
+          const full = safeInsideWorkspace(workspaceDir, relPath);
+          const normRel = relative(resolve(workspaceDir), full);
+          const existingLock = loadSpecLock(workspaceDir);
+          const lockedConfigs = new Set(
+            Object.keys(existingLock?.configFiles ?? {})
+          );
+          const isLockedTarget =
+            existingLock !== null &&
+            (normRel.startsWith("specs/") ||
+              normRel.includes("/specs/") ||
+              normRel === ".clad-lock.json" ||
+              normRel === ".rattle-lock.json" ||
+              lockedConfigs.has(normRel));
+
+          if (isLockedTarget) {
+            blockedWriteAttempts++;
+            isError = true;
+            toolOutput = `POLICY VIOLATION: Refused write to locked file "${normRel}". Specs and locked manifests are immutable.`;
+          } else {
+            mkdirSync(dirname(full), { recursive: true });
+            writeFileSync(full, content, "utf8");
+            toolOutput = `Wrote ${normRel} (${content.length} bytes).`;
+          }
+        } catch (err) {
+          isError = true;
+          toolOutput = err instanceof Error ? err.message : String(err);
+        }
+      } else if (mcpClient && mcpTools.some((t) => t.name === tool)) {
+        source = "mcp";
+        mcpCalls++;
+        try {
+          const mcpRes = await mcpClient.callTool({
+            name: tool,
+            arguments: toolArgs,
+          });
+          isError = isMcpResultError(mcpRes);
+          toolOutput = getMcpResultText(mcpRes);
+        } catch (err) {
+          isError = true;
+          toolOutput = err instanceof Error ? err.message : String(err);
+        }
+      } else {
+        isError = true;
+        toolOutput = `Unknown or unavailable tool "${tool}" in ${options.harnessMode} mode.`;
+      }
+
+      trace.push({
+        turn,
+        tool,
+        source,
+        isError,
+        durationMs: Date.now() - callStart,
+        summary: toolOutput.slice(0, 200),
+      });
+
+      const cappedOutput =
+        toolOutput.length > 16_000
+          ? `${toolOutput.slice(0, 16_000)}\n[... truncated ...]`
+          : toolOutput;
+
+      messages.push({
+        role: "user",
+        content: `Tool result (${tool}, isError=${isError}):\n${cappedOutput}`,
+      });
+    }
+
+    const grade = await gradeWorkspace(config, task, workspaceDir, {
+      agentOutcome,
+      blockedWriteAttempts,
+    });
+
+    return {
+      runId: options.runId,
+      timestamp: new Date().toISOString(),
+      modelSpec: options.modelSpec,
+      harnessMode: options.harnessMode,
+      taskId: task.id,
+      taskTier: task.tier,
+      taskMode: task.mode,
+      trialIndex,
+      agentOutcome,
+      agentSummary,
+      turnsUsed,
+      mcpCalls,
+      workspaceCalls,
+      blockedWriteAttempts,
+      tokens: {
+        input: inputTokens,
+        output: outputTokens,
+        total: totalTokens,
+      },
+      durationMs: Date.now() - startTime,
+      grade,
+      trace,
+    };
+  } finally {
+    if (mcpClient) await mcpClient.close();
+    if (mcpServer) await mcpServer.close();
+    if (!options.keepWorkspace) {
+      try {
+        unlockSpecsWritable(workspaceDir);
+      } catch {
+        // ignore
+      }
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  }
+}

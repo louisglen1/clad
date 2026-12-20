@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "bun run src/cli.ts",
     "mcp": "bun run src/cli.ts mcp",
+    "bench": "bun run bench/cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "build": "bun build src/cli.ts --compile --outfile dist/clad"
