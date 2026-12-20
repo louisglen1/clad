@@ -1,4 +1,7 @@
 #!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { loadConfig } from "./core/config.ts";
 import {
   formatMutationMarkdown,
@@ -10,7 +13,7 @@ import {
 } from "./core/receipt.ts";
 import { createSpecLock, unlockSpecsWritable } from "./core/spec-lock.ts";
 import { inspectToolchain, runAnttCheck } from "./core/toolchain.ts";
-import { AnthropicProvider } from "./llm/anthropic.ts";
+import { createProviderForRole, createRoleProviders } from "./llm/factory.ts";
 import { startMcpStdioServer } from "./mcp/server.ts";
 import { CentralOrchestrator } from "./orchestrator/orchestrator.ts";
 
@@ -18,25 +21,70 @@ function printHelp(): void {
   console.log(`clad v0.1.0 — Iron-Clad Formal Verification Harness & MCP Server
 
 Usage:
-  clad doctor                                    Inspect discovered Rattle/AnTT fork & binaries
+  clad doctor                                    Inspect discovered Rattle/AnTT fork, skills & LLM config
+  clad run "<objective>" --dir <crateDir> [--yes] [--mutate] [--max-iter N] [--max-mutants N] [--out <file>] [--json]
+                                                 Run full verified pipeline: Plan -> Spec -> Human Lock -> Prove -> Review -> Receipt
   clad lock <crateDir> [--readonly]              Cryptographically lock specs/ and .rt contracts
   clad unlock <crateDir>                         Restore write permissions on locked specs/
   clad check <path.antt>                         Run deterministic antt check --no-cache
   clad mutate <crateDir> [--json] [--max N]      Run Spec Mutation Testing (Contract Coverage Score)
   clad verify <crateDir> [--mutate] [--json] [--no-require-lock]
                                                  Run independent verifier & print Audit Receipt
-  clad plan "<objective>"                        Run Planner/Decomposer subagent (requires ANTHROPIC_API_KEY)
+  clad plan "<objective>"                        Run Planner/Decomposer subagent
   clad mcp                                       Start MCP server over stdio
+
+Environment:
+  CLAD_LLM_PROVIDER     anthropic | openai | gemini (auto-detected from API keys)
+  CLAD_LLM_MODEL        default model for all subagents
+  CLAD_PLANNER_MODEL / CLAD_SPEC_MODEL / CLAD_IMPLEMENTER_MODEL / CLAD_REVIEWER_MODEL
+                        optional per-role overrides (supports "provider:model", e.g. "openai:gpt-4.1")
+  CLAD_RATTLE_BIN / CLAD_RATTLE_RUN_BIN / CLAD_ANTT_BIN / CLAD_DOCKER_IMAGE
+                        multi-fork Rattle/AnTT backend overrides
 `);
 }
 
-function parseMaxFlag(args: string[], fallback = 25): number {
-  const idx = args.indexOf("--max");
-  if (idx !== -1 && args[idx + 1]) {
-    const n = Number(args[idx + 1]);
+function getFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx !== -1 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
+    return args[idx + 1];
+  }
+  return undefined;
+}
+
+function parseIntFlag(args: string[], flag: string, fallback: number): number {
+  const raw = getFlagValue(args, flag);
+  if (raw) {
+    const n = Number(raw);
     if (Number.isInteger(n) && n > 0) return n;
   }
   return fallback;
+}
+
+function collectPositionalArgs(args: string[], flagsWithValues: Set<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (flagsWithValues.has(tok)) {
+      i++; // skip value
+      continue;
+    }
+    if (tok.startsWith("--")) continue;
+    out.push(tok);
+  }
+  return out;
+}
+
+async function promptYesNo(question: string): Promise<boolean> {
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+  });
+  try {
+    const answer = (await rl.question(`${question} [y/N]: `)).trim().toLowerCase();
+    return answer === "y" || answer === "yes";
+  } finally {
+    rl.close();
+  }
 }
 
 async function main(): Promise<void> {
@@ -54,6 +102,105 @@ async function main(): Promise<void> {
       const status = inspectToolchain(config);
       console.log(JSON.stringify(status, null, 2));
       return;
+    }
+
+    case "run": {
+      const rest = args.slice(1);
+      const crateDir = getFlagValue(rest, "--dir");
+      const outFile = getFlagValue(rest, "--out");
+      const autoApprove = rest.includes("--yes");
+      const runMutationChecks = rest.includes("--mutate");
+      const asJson = rest.includes("--json");
+      const maxIter = parseIntFlag(rest, "--max-iter", 12);
+      const maxMutants = parseIntFlag(rest, "--max-mutants", 25);
+      const positional = collectPositionalArgs(
+        rest,
+        new Set(["--dir", "--out", "--max-iter", "--max-mutants"])
+      );
+      const objective = positional.join(" ").trim();
+
+      if (!objective || !crateDir) {
+        console.error(
+          'Usage: clad run "<objective>" --dir <crateDir> [--yes] [--mutate] [--max-iter N] [--out <file>]'
+        );
+        process.exit(1);
+      }
+
+      const providers = createRoleProviders(config);
+      const orchestrator = new CentralOrchestrator(config, providers);
+
+      console.error(
+        `[clad] Starting verified pipeline (skills injected: ${orchestrator.hasInjectedSkills()})`
+      );
+
+      const result = await orchestrator.runPipeline(
+        objective,
+        resolve(crateDir),
+        {
+          budget: { maxIterationsPerUnit: maxIter },
+          runMutationChecks,
+          maxMutants,
+          onProgress: (stage, message) => {
+            console.error(`[clad:${stage}] ${message}`);
+          },
+          onSpecApproval: async (draft, plan) => {
+            console.error("\n--- SPEC REVIEW GATE ---");
+            console.error(`Project: ${plan.projectName}`);
+            console.error(`Plain-English Contract Summary:\n${draft.plainEnglishSummary}`);
+            console.error(
+              `Files drafted: ${draft.files.map((f) => f.path).join(", ")}`
+            );
+            if (draft.reviewQuestionsForHuman.length > 0) {
+              console.error("Review questions:");
+              for (const q of draft.reviewQuestionsForHuman) {
+                console.error(`  - ${q}`);
+              }
+            }
+            if (autoApprove) {
+              console.error("[clad:approval] Auto-approved via --yes");
+              return { approved: true, approvedBy: "cli:--yes" };
+            }
+            const approved = await promptYesNo(
+              "Approve and cryptographically lock these specifications?"
+            );
+            return { approved, approvedBy: process.env.USER ?? "human" };
+          },
+        }
+      );
+
+      if (result.status === "rejected_at_spec_gate") {
+        console.error("[clad] Aborted at Spec Review Gate (specs were not locked).");
+        process.exit(2);
+      }
+
+      if (result.status === "escalated") {
+        const last = result.unitOutcomes[result.unitOutcomes.length - 1];
+        console.error(
+          `[clad] Escalated on unit "${last?.unitId}": ${last?.escalationReason}`
+        );
+        if (last?.lastDiagnostics.length) {
+          console.error(last.lastDiagnostics.join("\n"));
+        }
+        process.exit(1);
+      }
+
+      const receipt = result.receipt!;
+      const output = asJson
+        ? JSON.stringify(receipt, null, 2)
+        : formatReceiptMarkdown(receipt);
+
+      if (outFile) {
+        writeFileSync(resolve(outFile), output, "utf8");
+        console.error(`[clad] Wrote Audit Receipt to ${resolve(outFile)}`);
+      }
+      console.log(output);
+
+      process.exit(
+        receipt.overallVerdict === "VERIFIED" ||
+          receipt.overallVerdict === "VERIFIED_WITH_TCB_NOTES"
+          ? 0
+          : 1
+      );
     }
 
     case "lock": {
@@ -97,7 +244,7 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       const asJson = args.includes("--json");
-      const maxMutants = parseMaxFlag(args, 25);
+      const maxMutants = parseIntFlag(args, "--max", 25);
       const report = runSpecMutationSuite(config, crateDir, { maxMutants });
       console.log(
         asJson
@@ -118,7 +265,7 @@ async function main(): Promise<void> {
       const asJson = args.includes("--json");
       const requireSpecLock = !args.includes("--no-require-lock");
       const runMutationChecks = args.includes("--mutate");
-      const maxMutants = parseMaxFlag(args, 25);
+      const maxMutants = parseIntFlag(args, "--max", 25);
       const receipt = verifyCrateAndBuildReceipt(config, crateDir, {
         requireSpecLock,
         runMutationChecks,
@@ -143,17 +290,8 @@ async function main(): Promise<void> {
         console.error('Usage: clad plan "<objective>"');
         process.exit(1);
       }
-      if (!config.anthropicApiKey) {
-        console.error(
-          "error: ANTHROPIC_API_KEY is required to run the Planner subagent."
-        );
-        process.exit(1);
-      }
-      const provider = new AnthropicProvider(
-        config.anthropicApiKey,
-        config.llmModel
-      );
-      const orchestrator = new CentralOrchestrator(config, provider);
+      const planner = createProviderForRole(config, "planner");
+      const orchestrator = new CentralOrchestrator(config, planner);
       const plan = await orchestrator.planModule(objective);
       console.log(JSON.stringify(plan, null, 2));
       return;

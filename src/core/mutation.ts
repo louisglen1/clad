@@ -11,7 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
-import { runAnttCheck } from "./toolchain.ts";
+import {
+  buildRattleProvedCommand,
+  runAnttCheck,
+  runRattleProvedBuild,
+} from "./toolchain.ts";
 import type {
   MutantOperator,
   MutantResult,
@@ -299,10 +303,30 @@ function collectAnttTargets(dir: string): string[] {
   return walkFiles(dir).filter((f) => f.endsWith(".antt"));
 }
 
+function collectRtTargets(dir: string): string[] {
+  return walkFiles(dir).filter((f) => f.endsWith(".rt") || f.endsWith(".rs"));
+}
+
 function verifySnapshotDir(
   config: HarnessConfig,
   sandboxDir: string
 ): { passed: boolean; diagnostic?: string } {
+  const rtFiles = collectRtTargets(sandboxDir);
+  const rattlePlan = buildRattleProvedCommand(config, sandboxDir);
+
+  // If `.rt` files exist and a full Rattle backend (rattle-run / bazel / docker) is configured,
+  // run the real proved Rattle build on this mutant!
+  if (rtFiles.length > 0 && rattlePlan.backend !== "unavailable") {
+    const build = runRattleProvedBuild(config, sandboxDir);
+    if (!build.passed) {
+      return {
+        passed: false,
+        diagnostic: build.diagnostics.slice(0, 3).join(" | "),
+      };
+    }
+    return { passed: true };
+  }
+
   const anttFiles = collectAnttTargets(sandboxDir);
   if (anttFiles.length === 0) {
     return {

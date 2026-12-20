@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
+import { loadForkSkills } from "./skills.ts";
 import { sha256File } from "./spec-lock.ts";
 import type { AntiCheatViolation, TcbItem, TcbSurface } from "./types.ts";
 
@@ -21,6 +22,15 @@ export interface AnttCheckResult {
   rawOutput: string;
 }
 
+export interface RattleBuildResult {
+  backend: "rattle-run" | "bazel" | "docker" | "unavailable";
+  command: string[];
+  passed: boolean;
+  exitCode: number;
+  diagnostics: string[];
+  rawOutput: string;
+}
+
 export interface ToolchainStatus {
   platform: string;
   forkSource: string;
@@ -31,8 +41,13 @@ export interface ToolchainStatus {
   anttCorePath: string | null;
   rattlePath: string | null;
   rattleBinarySha256: string | null;
+  rattleRunPath: string | null;
   rattleDockerImage: string | null;
+  dockerAvailable: boolean;
   bazelAvailable: boolean;
+  skillsAvailable: string[];
+  llmProvider: string;
+  llmModel: string;
   mode: "rattle_full" | "antt_only" | "unavailable";
 }
 
@@ -79,8 +94,6 @@ function walkAllFiles(dir: string): string[] {
 
 /**
  * Static anti-cheat & Trusted Computing Base (TCB) scanner for a Rattle/AnTT crate.
- * - Rejects proof bypasses (`proved = False`, `--unproved`, `--allow-holes`, `axioms`)
- * - Surfaces TCB items (`extern` FFI, `unsafe` blocks, `#![dialect(Rust)]`, native-extensions)
  */
 export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
   const absRoot = resolve(crateDir);
@@ -111,10 +124,7 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
             });
           }
         }
-        if (
-          Array.isArray(parsed["axioms"]) &&
-          parsed["axioms"].length > 0
-        ) {
+        if (Array.isArray(parsed["axioms"]) && parsed["axioms"].length > 0) {
           antiCheatViolations.push({
             rule: "AXIOMS_DECLARED",
             file: rel,
@@ -235,13 +245,24 @@ export function inspectToolchain(config: HarnessConfig): ToolchainStatus {
   let rattleBinarySha256: string | null = null;
   if (config.rattleBinPath && existsSync(config.rattleBinPath)) {
     rattleBinarySha256 = sha256File(config.rattleBinPath);
+  } else if (config.rattleRunBinPath && existsSync(config.rattleRunBinPath)) {
+    rattleBinarySha256 = sha256File(config.rattleRunBinPath);
   }
 
-  const bazelCheck = runSubprocess(["which", "bazel"]);
-  const bazelAvailable = bazelCheck.exitCode === 0;
+  const bazelAvailable = Boolean(Bun.which("bazel"));
+  const dockerAvailable = Boolean(Bun.which("docker"));
+
+  const skills = loadForkSkills(config, 256);
+  const skillsAvailable: string[] = [];
+  if (skills.rattle) skillsAvailable.push("rattle");
+  if (skills.antt) skillsAvailable.push("antt");
 
   let mode: ToolchainStatus["mode"] = "unavailable";
-  if (config.rattleBinPath && existsSync(config.rattleBinPath)) {
+  if (
+    (config.rattleRunBinPath && existsSync(config.rattleRunBinPath)) ||
+    (config.rattleBinPath && existsSync(config.rattleBinPath)) ||
+    (config.rattleDockerImage && dockerAvailable)
+  ) {
     mode = "rattle_full";
   } else if (config.anttBinPath && existsSync(config.anttBinPath)) {
     mode = "antt_only";
@@ -259,9 +280,123 @@ export function inspectToolchain(config: HarnessConfig): ToolchainStatus {
     anttCorePath: config.anttCoreBinPath,
     rattlePath: config.rattleBinPath,
     rattleBinarySha256,
+    rattleRunPath: config.rattleRunBinPath,
     rattleDockerImage: config.rattleDockerImage,
+    dockerAvailable,
     bazelAvailable,
+    skillsAvailable,
+    llmProvider: config.llmProvider,
+    llmModel: config.llmModel,
     mode,
+  };
+}
+
+/**
+ * Resolves the exact command to run a full `.rt` proved build across:
+ * 1. `rattle-run --proved` (e.g., prebuilt binary from `irhamuba/rattle-prebuilt` or `rattle-clad`)
+ * 2. `bazel build` with `BUILD.bazel` and `rattle` binary
+ * 3. `docker run --rm --platform linux/amd64` using `CLAD_DOCKER_IMAGE` (for Apple Silicon Macs)
+ */
+export function buildRattleProvedCommand(
+  config: HarnessConfig,
+  crateDir: string,
+  options: { threads?: number } = {}
+): {
+  backend: RattleBuildResult["backend"];
+  cmd: string[];
+  cwd: string;
+} {
+  const absCrate = resolve(crateDir);
+  const threads = options.threads ?? 4;
+
+  if (config.rattleRunBinPath && existsSync(config.rattleRunBinPath)) {
+    return {
+      backend: "rattle-run",
+      cmd: [config.rattleRunBinPath, "--proved", "--threads", String(threads)],
+      cwd: absCrate,
+    };
+  }
+
+  if (
+    config.rattleBinPath &&
+    existsSync(config.rattleBinPath) &&
+    existsSync(join(absCrate, "BUILD.bazel")) &&
+    Bun.which("bazel")
+  ) {
+    return {
+      backend: "bazel",
+      cmd: ["bazel", "build", "--nocache_test_results", "//..."],
+      cwd: absCrate,
+    };
+  }
+
+  if (config.rattleDockerImage && Bun.which("docker")) {
+    return {
+      backend: "docker",
+      cmd: [
+        "docker",
+        "run",
+        "--rm",
+        "--platform",
+        "linux/amd64",
+        "-v",
+        `${absCrate}:/work`,
+        "-w",
+        "/work",
+        config.rattleDockerImage,
+        "rattle-run",
+        "--proved",
+        "--threads",
+        String(threads),
+      ],
+      cwd: absCrate,
+    };
+  }
+
+  return { backend: "unavailable", cmd: [], cwd: absCrate };
+}
+
+/**
+ * Executes a full `.rt` proved Rattle build using the configured native binary,
+ * Bazel, or Docker bridge.
+ */
+export function runRattleProvedBuild(
+  config: HarnessConfig,
+  crateDir: string,
+  options: { threads?: number } = {}
+): RattleBuildResult {
+  const plan = buildRattleProvedCommand(config, crateDir, options);
+  if (plan.backend === "unavailable") {
+    return {
+      backend: "unavailable",
+      command: [],
+      passed: false,
+      exitCode: 127,
+      diagnostics: [
+        "No full Rattle backend configured. Set CLAD_RATTLE_RUN_BIN, CLAD_RATTLE_BIN (+ bazel), or CLAD_DOCKER_IMAGE.",
+      ],
+      rawOutput: "",
+    };
+  }
+
+  const out = runSubprocess(plan.cmd, {
+    cwd: plan.cwd,
+    env: config.rattleBinPath ? { RATTLE_BIN: config.rattleBinPath } : {},
+  });
+  const combined = [out.stdout, out.stderr].filter(Boolean).join("\n").trim();
+  const diagnostics = combined
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .slice(0, 30);
+
+  return {
+    backend: plan.backend,
+    command: plan.cmd,
+    passed: out.exitCode === 0,
+    exitCode: out.exitCode,
+    diagnostics,
+    rawOutput: combined,
   };
 }
 
@@ -282,7 +417,7 @@ export function runAnttCheck(
       rejectedDeclarations: 0,
       holesCount: 0,
       openGoals: [],
-      diagnostics: ["antt binary not found; set ANTT_BIN or build rattle/antt"],
+      diagnostics: ["antt binary not found; set CLAD_ANTT_BIN or build rattle/antt"],
       rawOutput: "",
     };
   }
@@ -300,7 +435,6 @@ export function runAnttCheck(
   let rejected = 0;
   let holes = 0;
 
-  // Example line: "/path/Nat.antt: 280 declaration(s) admitted, 0 rejected, 0 with holes"
   for (const m of combined.matchAll(
     /(\d+)\s+declaration\(s\)\s+admitted,\s+(\d+)\s+rejected,\s+(\d+)\s+with holes/g
   )) {

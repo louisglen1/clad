@@ -1,14 +1,27 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import type { HarnessConfig } from "../core/config.ts";
 import { verifyCrateAndBuildReceipt } from "../core/receipt.ts";
+import { formatSkillsForPrompt, loadForkSkills } from "../core/skills.ts";
 import {
   createSpecLock,
   loadSpecLock,
   verifySpecLock,
 } from "../core/spec-lock.ts";
-import { runAnttCheck, scanCrateSecuritySurface } from "../core/toolchain.ts";
+import {
+  buildRattleProvedCommand,
+  runAnttCheck,
+  runRattleProvedBuild,
+  scanCrateSecuritySurface,
+} from "../core/toolchain.ts";
 import {
   ModulePlanSchema,
   ProofBudgetSchema,
@@ -20,6 +33,7 @@ import {
   type SpecLockManifest,
   type VerificationReceipt,
 } from "../core/types.ts";
+import type { RoleProviders } from "../llm/factory.ts";
 import {
   completeStructuredJson,
   type LLMProvider,
@@ -64,6 +78,34 @@ export interface ProofLoopOutcome {
   lastDiagnostics: string[];
 }
 
+export interface PipelineRunOptions {
+  existingContext?: string;
+  budget?: Partial<ProofBudget>;
+  runMutationChecks?: boolean;
+  maxMutants?: number;
+  onSpecApproval: (
+    draft: SpecDraftOutput,
+    plan: ModulePlan
+  ) => Promise<{ approved: boolean; approvedBy?: string }>;
+  onProgress?: (stage: string, message: string) => void;
+}
+
+export interface PipelineRunResult {
+  status: "completed" | "rejected_at_spec_gate" | "escalated";
+  plan: ModulePlan;
+  draft: SpecDraftOutput;
+  specLock: SpecLockManifest | null;
+  unitOutcomes: ProofLoopOutcome[];
+  securityReview: SecurityReviewReport | null;
+  receipt: VerificationReceipt | null;
+  totalTokensSpent: number;
+}
+
+export interface OrchestratorOptions {
+  injectSkills?: boolean;
+  maxCharsPerSkill?: number;
+}
+
 /** Validates a relative file write path stays strictly inside `crateDir`. */
 function safeResolveInside(crateDir: string, relPath: string): string {
   const absRoot = resolve(crateDir);
@@ -72,6 +114,41 @@ function safeResolveInside(crateDir: string, relPath: string): string {
     throw new Error(`Path traversal rejected: "${relPath}" escapes crate root`);
   }
   return target;
+}
+
+/** Collects `.rt`, `.rs`, `.antt`, and `BUILD.bazel` contents for independent security audit. */
+function snapshotCrateFiles(crateDir: string): Record<string, string> {
+  const absRoot = resolve(crateDir);
+  const out: Record<string, string> = {};
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir)) {
+      if (
+        entry === ".git" ||
+        entry === "node_modules" ||
+        entry === ".memorygraph" ||
+        entry === "target"
+      ) {
+        continue;
+      }
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (
+        st.isFile() &&
+        (full.endsWith(".rt") ||
+          full.endsWith(".rs") ||
+          full.endsWith(".antt") ||
+          full.endsWith("BUILD.bazel") ||
+          full.endsWith("antt-project.json"))
+      ) {
+        out[relative(absRoot, full)] = readFileSync(full, "utf8");
+      }
+    }
+  };
+  walk(absRoot);
+  return out;
 }
 
 /** Verifies unit dependencies form a valid bottom-up order (no cycles or missing deps). */
@@ -95,20 +172,54 @@ export function validatePlanDag(plan: ModulePlan): string[] {
   return errors;
 }
 
+function isRoleProviders(
+  input: LLMProvider | RoleProviders
+): input is RoleProviders {
+  return "planner" in input && "specAuthor" in input;
+}
+
 export class CentralOrchestrator {
   private totalTokensSpent = 0;
+  private readonly providers: RoleProviders;
+  private readonly skillsPromptSuffix: string;
 
   constructor(
     private readonly config: HarnessConfig,
-    private readonly provider: LLMProvider
-  ) {}
+    providerOrRoles: LLMProvider | RoleProviders,
+    options: OrchestratorOptions = {}
+  ) {
+    this.providers = isRoleProviders(providerOrRoles)
+      ? providerOrRoles
+      : {
+          planner: providerOrRoles,
+          specAuthor: providerOrRoles,
+          implementer: providerOrRoles,
+          securityReviewer: providerOrRoles,
+        };
+
+    if (options.injectSkills !== false) {
+      const bundle = loadForkSkills(config, options.maxCharsPerSkill ?? 12_000);
+      this.skillsPromptSuffix = formatSkillsForPrompt(bundle);
+    } else {
+      this.skillsPromptSuffix = "";
+    }
+  }
 
   getTokensSpent(): number {
     return this.totalTokensSpent;
   }
 
+  hasInjectedSkills(): boolean {
+    return this.skillsPromptSuffix.length > 0;
+  }
+
   private trackUsage(usage: LLMUsage): void {
     this.totalTokensSpent += usage.totalTokens;
+  }
+
+  private withSkills(basePrompt: string): string {
+    if (!this.skillsPromptSuffix) return basePrompt;
+    return `${basePrompt}\n\n${this.skillsPromptSuffix}`;
   }
 
   /** Step 1: Planner / Decomposer subagent produces a validated bottom-up DAG. */
@@ -123,7 +234,7 @@ export class CentralOrchestrator {
     ].join("\n");
 
     const { data, usage } = await completeStructuredJson(
-      this.provider,
+      this.providers.planner,
       {
         system: PLANNER_SYSTEM_PROMPT,
         messages: [{ role: "user", content: userPrompt }],
@@ -134,7 +245,9 @@ export class CentralOrchestrator {
 
     const dagErrors = validatePlanDag(data);
     if (dagErrors.length > 0) {
-      throw new Error(`Invalid bottom-up ModulePlan DAG: ${dagErrors.join("; ")}`);
+      throw new Error(
+        `Invalid bottom-up ModulePlan DAG: ${dagErrors.join("; ")}`
+      );
     }
     return data;
   }
@@ -145,9 +258,9 @@ export class CentralOrchestrator {
     crateDir: string
   ): Promise<SpecDraftOutput> {
     const { data, usage } = await completeStructuredJson(
-      this.provider,
+      this.providers.specAuthor,
       {
-        system: SPEC_AUTHOR_SYSTEM_PROMPT,
+        system: this.withSkills(SPEC_AUTHOR_SYSTEM_PROMPT),
         messages: [
           {
             role: "user",
@@ -183,12 +296,6 @@ export class CentralOrchestrator {
 
   /**
    * Step 4: Implementer & Prover subagent runs a bounded proof-repair loop for one unit.
-   * Enforces:
-   * - No writes under `specs/`
-   * - Cryptographic Spec-Lock check after every attempt (rolls back on tamper!)
-   * - Static anti-cheat check
-   * - Real `antt check --no-cache` verification
-   * - Hard iteration, token, and wall-clock budgets
    */
   async implementAndProveUnit(
     unit: ModuleUnit,
@@ -241,9 +348,9 @@ export class CentralOrchestrator {
       ].join("\n");
 
       const { data, usage } = await completeStructuredJson(
-        this.provider,
+        this.providers.implementer,
         {
-          system: IMPLEMENTER_PROVER_SYSTEM_PROMPT,
+          system: this.withSkills(IMPLEMENTER_PROVER_SYSTEM_PROMPT),
           messages: [{ role: "user", content: prompt }],
         },
         ProofAttemptOutputSchema
@@ -295,7 +402,6 @@ export class CentralOrchestrator {
       // Guardrail 2: Cryptographic Spec-Lock verification
       const lockCheck = verifySpecLock(crateDir, manifest);
       if (!lockCheck.verified) {
-        // Roll back tampered files immediately
         for (const [dest, prev] of backups.entries()) {
           if (prev !== null) writeFileSync(dest, prev, "utf8");
         }
@@ -309,12 +415,13 @@ export class CentralOrchestrator {
       const surface = scanCrateSecuritySurface(crateDir);
       if (surface.antiCheatViolations.length > 0) {
         lastDiagnostics = surface.antiCheatViolations.map(
-          (v) => `ANTI-CHEAT VIOLATION [${v.rule}] ${v.file}:${v.line}: ${v.snippet}`
+          (v) =>
+            `ANTI-CHEAT VIOLATION [${v.rule}] ${v.file}:${v.line}: ${v.snippet}`
         );
         continue;
       }
 
-      // Guardrail 4: Deterministic AnTT verification (--no-cache)
+      // Guardrail 4: Deterministic verification (--no-cache AnTT + full Rattle build if configured)
       const targetFull = safeResolveInside(crateDir, unit.targetFile);
       if (unit.targetFile.endsWith(".antt")) {
         const anttRes = runAnttCheck(this.config, targetFull, {
@@ -333,32 +440,47 @@ export class CentralOrchestrator {
         }
         lastDiagnostics = anttRes.diagnostics;
       } else {
-        // For `.rt` units when running in AnTT-only mode on macOS, verify any modified `.antt` proof files
-        const anttEdits = data.files.filter((f) => f.path.endsWith(".antt"));
-        let allPassed = true;
-        const diags: string[] = [];
-        for (const f of anttEdits) {
-          const check = runAnttCheck(
-            this.config,
-            safeResolveInside(crateDir, f.path),
-            { noCache: true, cwd: crateDir }
-          );
-          if (!check.passed) {
-            allPassed = false;
-            diags.push(...check.diagnostics);
+        const rattlePlan = buildRattleProvedCommand(this.config, crateDir);
+        if (rattlePlan.backend !== "unavailable") {
+          const build = runRattleProvedBuild(this.config, crateDir);
+          if (build.passed) {
+            return {
+              unitId: unit.id,
+              succeeded: true,
+              iterationsUsed: iter,
+              tokensUsed: unitTokens,
+              escalated: false,
+              lastDiagnostics: [],
+            };
           }
+          lastDiagnostics = build.diagnostics;
+        } else {
+          const anttEdits = data.files.filter((f) => f.path.endsWith(".antt"));
+          let allPassed = true;
+          const diags: string[] = [];
+          for (const f of anttEdits) {
+            const check = runAnttCheck(
+              this.config,
+              safeResolveInside(crateDir, f.path),
+              { noCache: true, cwd: crateDir }
+            );
+            if (!check.passed) {
+              allPassed = false;
+              diags.push(...check.diagnostics);
+            }
+          }
+          if (allPassed) {
+            return {
+              unitId: unit.id,
+              succeeded: true,
+              iterationsUsed: iter,
+              tokensUsed: unitTokens,
+              escalated: false,
+              lastDiagnostics: [],
+            };
+          }
+          lastDiagnostics = diags;
         }
-        if (allPassed) {
-          return {
-            unitId: unit.id,
-            succeeded: true,
-            iterationsUsed: iter,
-            tokensUsed: unitTokens,
-            escalated: false,
-            lastDiagnostics: [],
-          };
-        }
-        lastDiagnostics = diags;
       }
     }
 
@@ -379,7 +501,7 @@ export class CentralOrchestrator {
     crateFilesSnapshot: Record<string, string>
   ): Promise<SecurityReviewReport> {
     const { data, usage } = await completeStructuredJson(
-      this.provider,
+      this.providers.securityReviewer,
       {
         system: SECURITY_REVIEWER_SYSTEM_PROMPT,
         messages: [
@@ -404,11 +526,104 @@ export class CentralOrchestrator {
   /** Step 6: Deterministic Independent Verifier & Receipt generation. */
   issueVerificationReceipt(
     crateDir: string,
-    securityReview: SecurityReviewReport | null = null
+    securityReview: SecurityReviewReport | null = null,
+    options: { runMutationChecks?: boolean; maxMutants?: number } = {}
   ): VerificationReceipt {
     return verifyCrateAndBuildReceipt(this.config, crateDir, {
       requireSpecLock: true,
+      runMutationChecks: options.runMutationChecks,
+      maxMutants: options.maxMutants,
       securityReview,
     });
+  }
+
+  /**
+   * Full end-to-end verified pipeline:
+   * Plan -> Draft Specs -> Human Approval & Cryptographic Lock -> Bottom-Up Proof Loops
+   * -> System-Level Security Review -> Independent Verifier (+ Optional Spec Mutation Checks) & Receipt.
+   */
+  async runPipeline(
+    objective: string,
+    crateDir: string,
+    options: PipelineRunOptions
+  ): Promise<PipelineRunResult> {
+    const log = options.onProgress ?? (() => {});
+    mkdirSync(resolve(crateDir), { recursive: true });
+
+    log("plan", `Decomposing objective into bottom-up verifiable units...`);
+    const plan = await this.planModule(objective, options.existingContext ?? "");
+
+    log("spec", `Drafting formal specifications for ${plan.units.length} unit(s)...`);
+    const draft = await this.draftSpecs(plan, crateDir);
+
+    log("approval", `Awaiting human sign-off before locking specifications...`);
+    const approval = await options.onSpecApproval(draft, plan);
+    if (!approval.approved) {
+      return {
+        status: "rejected_at_spec_gate",
+        plan,
+        draft,
+        specLock: null,
+        unitOutcomes: [],
+        securityReview: null,
+        receipt: null,
+        totalTokensSpent: this.totalTokensSpent,
+      };
+    }
+
+    log("lock", `Cryptographically locking specs and .rt contracts...`);
+    const specLock = this.lockApprovedSpecs(
+      crateDir,
+      approval.approvedBy ?? "human",
+      true
+    );
+
+    const implUnits = plan.units.filter((u) => u.kind !== "spec");
+    const unitOutcomes: ProofLoopOutcome[] = [];
+    for (const unit of implUnits) {
+      log("prove", `Implementing & proving unit "${unit.id}" (${unit.targetFile})...`);
+      const outcome = await this.implementAndProveUnit(
+        unit,
+        crateDir,
+        options.budget
+      );
+      unitOutcomes.push(outcome);
+      if (!outcome.succeeded) {
+        return {
+          status: "escalated",
+          plan,
+          draft,
+          specLock,
+          unitOutcomes,
+          securityReview: null,
+          receipt: null,
+          totalTokensSpent: this.totalTokensSpent,
+        };
+      }
+    }
+
+    log("security_review", `Running independent System-Level Security Reviewer...`);
+    const snapshot = snapshotCrateFiles(crateDir);
+    const securityReview = await this.runSystemSecurityReview(plan, snapshot);
+
+    log(
+      "verify",
+      `Running deterministic --no-cache verification${options.runMutationChecks ? " + Spec Mutation Testing" : ""}...`
+    );
+    const receipt = this.issueVerificationReceipt(crateDir, securityReview, {
+      runMutationChecks: options.runMutationChecks,
+      maxMutants: options.maxMutants,
+    });
+
+    return {
+      status: "completed",
+      plan,
+      draft,
+      specLock,
+      unitOutcomes,
+      securityReview,
+      receipt,
+      totalTokensSpent: this.totalTokensSpent,
+    };
   }
 }

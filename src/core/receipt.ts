@@ -5,9 +5,11 @@ import type { HarnessConfig } from "./config.ts";
 import { runSpecMutationSuite } from "./mutation.ts";
 import { loadSpecLock, verifySpecLock } from "./spec-lock.ts";
 import {
+  buildRattleProvedCommand,
   getGitCommitSha,
   inspectToolchain,
   runAnttCheck,
+  runRattleProvedBuild,
   scanCrateSecuritySurface,
 } from "./toolchain.ts";
 import type {
@@ -17,7 +19,7 @@ import type {
   VerificationReceipt,
 } from "./types.ts";
 
-function collectAnttFiles(crateDir: string): string[] {
+function collectByExt(crateDir: string, exts: string[]): string[] {
   const absRoot = resolve(crateDir);
   const found: string[] = [];
   const walk = (dir: string) => {
@@ -34,7 +36,9 @@ function collectAnttFiles(crateDir: string): string[] {
       const full = join(dir, entry);
       const st = statSync(full);
       if (st.isDirectory()) walk(full);
-      else if (st.isFile() && full.endsWith(".antt")) found.push(full);
+      else if (st.isFile() && exts.some((e) => full.endsWith(e))) {
+        found.push(full);
+      }
     }
   };
   walk(absRoot);
@@ -91,13 +95,15 @@ export function verifyCrateAndBuildReceipt(
       "Upstream Rattle source-to-MIR frontend and AnTT kernel are part of the trusted computing base (not yet independently audited).",
   });
 
-  // 3. Deterministic verification with --no-cache
-  const anttFiles = collectAnttFiles(absRoot);
+  // 3. Deterministic verification with --no-cache (full Rattle build when available + AnTT check)
+  const anttFiles = collectByExt(absRoot, [".antt"]);
+  const rtFiles = collectByExt(absRoot, [".rt", ".rs"]);
   let totalAdmitted = 0;
   let totalRejected = 0;
   let totalHoles = 0;
   let worstExitCode = 0;
   const allDiagnostics: string[] = [];
+  const checkedFiles: string[] = anttFiles.map((f) => relative(absRoot, f));
 
   if (toolchain.mode !== "unavailable") {
     for (const file of anttFiles) {
@@ -115,6 +121,25 @@ export function verifyCrateAndBuildReceipt(
         allDiagnostics.push(
           `${relative(absRoot, file)}: ${check.diagnostics.join(" | ")}`
         );
+      }
+    }
+
+    if (rtFiles.length > 0) {
+      const rattlePlan = buildRattleProvedCommand(config, absRoot);
+      if (rattlePlan.backend !== "unavailable") {
+        const build = runRattleProvedBuild(config, absRoot);
+        checkedFiles.push(...rtFiles.map((f) => relative(absRoot, f)));
+        if (!build.passed) {
+          if (worstExitCode === 0) worstExitCode = build.exitCode;
+          allDiagnostics.push(
+            `rattle (${build.backend}): ${build.diagnostics.join(" | ")}`
+          );
+        }
+      } else {
+        tcbItems.push({
+          category: "unverified_frontend",
+          detail: `${rtFiles.length} .rt/.rs source file(s) present, verified in antt_only mode. Configure CLAD_RATTLE_RUN_BIN, CLAD_RATTLE_BIN (+ bazel), or CLAD_DOCKER_IMAGE for full proved compilation.`,
+        });
       }
     }
   } else {
@@ -188,7 +213,7 @@ export function verifyCrateAndBuildReceipt(
     },
     verification: {
       mode: toolchain.mode,
-      checkedFiles: anttFiles.map((f) => relative(absRoot, f)),
+      checkedFiles,
       admittedDeclarations: totalAdmitted,
       rejectedDeclarations: totalRejected,
       holesCount: totalHoles,

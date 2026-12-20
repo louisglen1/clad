@@ -1,11 +1,15 @@
 export * from "./core/types.ts";
 export * from "./core/config.ts";
+export * from "./core/skills.ts";
 export * from "./core/spec-lock.ts";
 export * from "./core/toolchain.ts";
 export * from "./core/mutation.ts";
 export * from "./core/receipt.ts";
 export * from "./llm/provider.ts";
 export * from "./llm/anthropic.ts";
+export * from "./llm/openai.ts";
+export * from "./llm/gemini.ts";
+export * from "./llm/factory.ts";
 export * from "./orchestrator/prompts.ts";
 export * from "./orchestrator/orchestrator.ts";
 export { createCladMcpServer, startMcpStdioServer } from "./mcp/server.ts";

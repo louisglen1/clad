@@ -20,7 +20,7 @@ import {
   verifySpecLock,
 } from "../core/spec-lock.ts";
 import { inspectToolchain, runAnttCheck } from "../core/toolchain.ts";
-import { AnthropicProvider } from "../llm/anthropic.ts";
+import { createProviderForRole } from "../llm/factory.ts";
 import { CentralOrchestrator } from "../orchestrator/orchestrator.ts";
 
 const LockSpecsArgs = z.object({
@@ -254,29 +254,27 @@ export function createCladMcpServer(
 
       case "clad_plan_module": {
         const { objective, existingContext } = PlanModuleArgs.parse(args);
-        if (!config.anthropicApiKey) {
+        try {
+          const provider = createProviderForRole(config, "planner");
+          const orchestrator = new CentralOrchestrator(config, provider);
+          const plan = await orchestrator.planModule(
+            objective,
+            existingContext ?? ""
+          );
+          return {
+            content: [{ type: "text", text: JSON.stringify(plan, null, 2) }],
+          };
+        } catch (err) {
           return {
             isError: true,
             content: [
               {
                 type: "text",
-                text: "ANTHROPIC_API_KEY is not configured. Set ANTHROPIC_API_KEY to run LLM subagents.",
+                text: err instanceof Error ? err.message : String(err),
               },
             ],
           };
         }
-        const provider = new AnthropicProvider(
-          config.anthropicApiKey,
-          config.llmModel
-        );
-        const orchestrator = new CentralOrchestrator(config, provider);
-        const plan = await orchestrator.planModule(
-          objective,
-          existingContext ?? ""
-        );
-        return {
-          content: [{ type: "text", text: JSON.stringify(plan, null, 2) }],
-        };
       }
 
       default:

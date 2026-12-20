@@ -207,4 +207,120 @@ invert on = off
     expect(md).toContain("Verification & TCB Audit Receipt");
     expect(md).toContain("VERIFIED_WITH_TCB_NOTES");
   });
+
+  test("runPipeline enforces human Spec Review Gate (abort on reject, full verify+mutate on approve)", async () => {
+    const crateDir = mkdtempSync(join(tmpdir(), "clad-pipeline-"));
+    tempDirs.push(crateDir);
+
+    let capturedSpecSystemPrompt = "";
+    const makeMock = () =>
+      new MockLLMProvider((req, callIdx) => {
+        if (callIdx === 0) {
+          return JSON.stringify({
+            projectName: "iron-bit",
+            objective: "Verified Bit inverter",
+            rationale: "Single minimal verified AnTT unit",
+            units: [
+              {
+                id: "impl-flip",
+                name: "Bit flip",
+                kind: "function",
+                targetFile: "Lib.antt",
+                dependencies: [],
+                summary: "Implements flip with exact spec",
+                securityProperties: ["involution"],
+                estimatedComplexity: "low",
+              },
+            ],
+            systemLevelRisksToReview: [],
+          });
+        }
+        if (callIdx === 1) {
+          capturedSpecSystemPrompt = req.system;
+          return JSON.stringify({
+            plainEnglishSummary: "Bit inverter must map b0->b1 and b1->b0.",
+            files: [
+              {
+                path: "antt-project.json",
+                content: JSON.stringify({ name: "iron_bit", src: "." }),
+              },
+              {
+                path: "specs/antt-project.json",
+                content: JSON.stringify({ name: "iron_bit_specs", src: "." }),
+              },
+              {
+                path: "specs/Lib.antt",
+                content: `data Bit : Type 0 where\n  b0 : Bit\n  b1 : Bit\n`,
+              },
+            ],
+            reviewQuestionsForHuman: ["Approve Bit spec?"],
+          });
+        }
+        if (callIdx === 2) {
+          return JSON.stringify({
+            status: "attempt",
+            reasoning: "Implement flip with exact proofs",
+            files: [
+              {
+                path: "Lib.antt",
+                content: `data Bit : Type 0 where
+  b0 : Bit
+  b1 : Bit
+
+data Eq (A : Type 0) (x : A) : A → Type 0 where
+  refl : Eq A x x
+
+flip : Bit → Bit
+flip b0 = b1
+flip b1 = b0
+
+spec_flip_b0 : Eq Bit (flip b0) b1
+unfolding flip
+spec_flip_b0 = refl
+
+spec_flip_b1 : Eq Bit (flip b1) b0
+unfolding flip
+spec_flip_b1 = refl
+`,
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          reviewerModel: "mock-verifier-v1",
+          reviewedAt: new Date().toISOString(),
+          passed: true,
+          summary: "Clean stateless logic.",
+          findings: [],
+        });
+      });
+
+    const config = loadConfig({ llmProvider: "mock" });
+
+    // Case A: Human rejects at Spec Review Gate -> stops cleanly before locking or proving
+    const orchReject = new CentralOrchestrator(config, makeMock());
+    const rejected = await orchReject.runPipeline("Verified Bit inverter", crateDir, {
+      onSpecApproval: async () => ({ approved: false }),
+    });
+    expect(rejected.status).toBe("rejected_at_spec_gate");
+    expect(rejected.specLock).toBeNull();
+    expect(capturedSpecSystemPrompt).toContain("REFERENCE SKILL: RATTLE");
+
+    // Case B: Human approves -> locks, proves, runs live Spec Mutation Testing (100% killed!), reviews, emits receipt
+    const crateDirOk = mkdtempSync(join(tmpdir(), "clad-pipeline-ok-"));
+    tempDirs.push(crateDirOk);
+    const orchApprove = new CentralOrchestrator(config, makeMock());
+    const approved = await orchApprove.runPipeline(
+      "Verified Bit inverter",
+      crateDirOk,
+      {
+        runMutationChecks: true,
+        onSpecApproval: async () => ({ approved: true, approvedBy: "louis" }),
+      }
+    );
+    expect(approved.status).toBe("completed");
+    expect(approved.specLock?.approvedBy).toBe("louis");
+    expect(approved.receipt?.mutationCoverage?.mutationScore).toBe(1);
+    expect(approved.receipt?.overallVerdict).toBe("VERIFIED_WITH_TCB_NOTES");
+  });
 });

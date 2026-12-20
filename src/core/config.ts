@@ -1,16 +1,36 @@
 import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
+export type LLMProviderName = "anthropic" | "openai" | "gemini" | "mock";
+
+export type SubagentRole =
+  | "planner"
+  | "specAuthor"
+  | "implementer"
+  | "securityReviewer";
+
+export interface RoleModelOverrides {
+  planner?: string;
+  specAuthor?: string;
+  implementer?: string;
+  securityReviewer?: string;
+}
+
 export interface HarnessConfig {
   rattleRepoPath: string | null;
   forkSource: string;
   anttBinPath: string | null;
   anttCoreBinPath: string | null;
   rattleBinPath: string | null;
+  rattleRunBinPath: string | null;
   rattleDockerImage: string | null;
-  llmProvider: "anthropic" | "mock";
+  llmProvider: LLMProviderName;
   llmModel: string;
+  roleModels: RoleModelOverrides;
   anthropicApiKey: string | null;
+  openaiApiKey: string | null;
+  openaiBaseUrl: string;
+  geminiApiKey: string | null;
 }
 
 interface ResolvedBinary {
@@ -37,11 +57,25 @@ function whichSafe(bin: string): string | null {
   }
 }
 
+function defaultModelForProvider(provider: LLMProviderName): string {
+  switch (provider) {
+    case "anthropic":
+      return "claude-sonnet-4-5";
+    case "openai":
+      return "gpt-4.1";
+    case "gemini":
+      return "gemini-2.5-pro";
+    case "mock":
+      return "mock-verifier-v1";
+  }
+}
+
 /**
- * Multi-fork backend discovery supporting any Rattle/AnTT fork or prebuilt binary:
- * - Explicit env overrides (`CLAD_RATTLE_BIN`, `CLAD_ANTT_BIN`, `CLAD_DOCKER_IMAGE`, etc.)
- * - Local forks (`CLAD_RATTLE_REPO`, `~/Projects/rattle-clad`, `~/Projects/rattle`, etc.)
+ * Multi-fork backend discovery & multi-provider LLM config:
+ * - Explicit env overrides (`CLAD_RATTLE_BIN`, `CLAD_RATTLE_RUN_BIN`, `CLAD_ANTT_BIN`, `CLAD_DOCKER_IMAGE`)
+ * - Local forks (`CLAD_RATTLE_REPO`, `~/Projects/rattle-clad`, `~/Projects/rattle`)
  * - Prebuilt binaries on PATH (`rattle`, `rattle-run`, `antt`, `antt-core`)
+ * - Multi-provider LLM keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) + per-role models
  */
 export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfig {
   const home = process.env.HOME ?? "";
@@ -140,6 +174,19 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
               ]
             : []),
           { path: whichSafe("rattle"), source: "path-prebuilt" },
+        ]);
+
+  const rattleRunResolved =
+    overrides.rattleRunBinPath !== undefined
+      ? {
+          path: overrides.rattleRunBinPath,
+          source: overrides.rattleRunBinPath ? "override" : "none",
+        }
+      : firstExisting([
+          {
+            path: process.env.CLAD_RATTLE_RUN_BIN,
+            source: "env:CLAD_RATTLE_RUN_BIN",
+          },
           { path: whichSafe("rattle-run"), source: "path-prebuilt" },
         ]);
 
@@ -151,19 +198,42 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
 
   const forkSource =
     overrides.forkSource ??
-    (rattleResolved.path
-      ? rattleResolved.source
-      : anttResolved.path
-        ? anttResolved.source
+    (rattleRunResolved.path
+      ? rattleRunResolved.source
+      : rattleResolved.path
+        ? rattleResolved.source
         : dockerImage
           ? `docker:${dockerImage}`
-          : "none");
+          : anttResolved.path
+            ? anttResolved.source
+            : "none");
 
-  const rawProvider =
+  const llmProvider: LLMProviderName =
     overrides.llmProvider ??
-    (process.env.CLAD_LLM_PROVIDER as "anthropic" | "mock" | undefined) ??
-    (process.env.RATTLE_HARNESS_PROVIDER as "anthropic" | "mock" | undefined) ??
-    "anthropic";
+    (process.env.CLAD_LLM_PROVIDER as LLMProviderName | undefined) ??
+    (process.env.RATTLE_HARNESS_PROVIDER as LLMProviderName | undefined) ??
+    (process.env.ANTHROPIC_API_KEY
+      ? "anthropic"
+      : process.env.OPENAI_API_KEY
+        ? "openai"
+        : process.env.GEMINI_API_KEY
+          ? "gemini"
+          : "anthropic");
+
+  const llmModel =
+    overrides.llmModel ??
+    process.env.CLAD_LLM_MODEL ??
+    process.env.RATTLE_HARNESS_MODEL ??
+    defaultModelForProvider(llmProvider);
+
+  const roleModels: RoleModelOverrides = {
+    planner: overrides.roleModels?.planner ?? process.env.CLAD_PLANNER_MODEL,
+    specAuthor: overrides.roleModels?.specAuthor ?? process.env.CLAD_SPEC_MODEL,
+    implementer:
+      overrides.roleModels?.implementer ?? process.env.CLAD_IMPLEMENTER_MODEL,
+    securityReviewer:
+      overrides.roleModels?.securityReviewer ?? process.env.CLAD_REVIEWER_MODEL,
+  };
 
   return {
     rattleRepoPath: discoveredRepo,
@@ -171,16 +241,26 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
     anttBinPath: anttResolved.path,
     anttCoreBinPath: anttCoreResolved.path,
     rattleBinPath: rattleResolved.path,
+    rattleRunBinPath: rattleRunResolved.path,
     rattleDockerImage: dockerImage,
-    llmProvider: rawProvider,
-    llmModel:
-      overrides.llmModel ??
-      process.env.CLAD_LLM_MODEL ??
-      process.env.RATTLE_HARNESS_MODEL ??
-      "claude-sonnet-4-5",
+    llmProvider,
+    llmModel,
+    roleModels,
     anthropicApiKey:
       overrides.anthropicApiKey !== undefined
         ? overrides.anthropicApiKey
         : process.env.ANTHROPIC_API_KEY ?? null,
+    openaiApiKey:
+      overrides.openaiApiKey !== undefined
+        ? overrides.openaiApiKey
+        : process.env.OPENAI_API_KEY ?? null,
+    openaiBaseUrl:
+      overrides.openaiBaseUrl ??
+      process.env.OPENAI_BASE_URL ??
+      "https://api.openai.com/v1",
+    geminiApiKey:
+      overrides.geminiApiKey !== undefined
+        ? overrides.geminiApiKey
+        : process.env.GEMINI_API_KEY ?? null,
   };
 }
