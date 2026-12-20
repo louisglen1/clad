@@ -21,8 +21,12 @@ afterEach(() => {
   }
 });
 
+const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+
 describe("CentralOrchestrator end-to-end verified pipeline", () => {
-  test("blocks spec-gaming attempt, repairs proof, passes live AnTT, and issues Audit Receipt", async () => {
+  test.skipIf(skipLiveAnttInCi)(
+    "blocks spec-gaming attempt, repairs proof, passes live AnTT, and issues Audit Receipt",
+    async () => {
     const crateDir = mkdtempSync(join(tmpdir(), "rattle-e2e-"));
     tempDirs.push(crateDir);
 
@@ -206,9 +210,12 @@ invert on = off
     const md = formatReceiptMarkdown(receipt);
     expect(md).toContain("Verification & TCB Audit Receipt");
     expect(md).toContain("VERIFIED_WITH_TCB_NOTES");
-  });
+    }
+  );
 
-  test("runPipeline enforces human Spec Review Gate (abort on reject, full verify+mutate on approve)", async () => {
+  test.skipIf(skipLiveAnttInCi)(
+    "runPipeline enforces human Spec Review Gate (abort on reject, full verify+mutate on approve)",
+    async () => {
     const crateDir = mkdtempSync(join(tmpdir(), "clad-pipeline-"));
     tempDirs.push(crateDir);
 
@@ -322,5 +329,6 @@ spec_flip_b1 = refl
     expect(approved.specLock?.approvedBy).toBe("louis");
     expect(approved.receipt?.mutationCoverage?.mutationScore).toBe(1);
     expect(approved.receipt?.overallVerdict).toBe("VERIFIED_WITH_TCB_NOTES");
-  });
+    }
+  );
 });

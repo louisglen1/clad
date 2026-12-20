@@ -32,14 +32,32 @@ bun test
 bun run dev -- doctor
 
 # Try the included live Spec Mutation Testing demos (reproduces anthropics/rattle#369)
-bun run dev -- mutate examples/strong-spec   # 100.0% killed -> STRONG_SPEC
-bun run dev -- mutate examples/weak-spec     #   0.0% killed -> WEAK_SPEC_DETECTED
+bun run dev -- mutate examples/strong-spec --concurrency 4   # 100.0% killed -> STRONG_SPEC
+bun run dev -- mutate examples/weak-spec --concurrency 4     #   0.0% killed -> WEAK_SPEC_DETECTED
+
+# Incrementally analyze or bootstrap an existing Rust file into a #![dialect(Rust)] Rattle crate
+bun run dev -- migrate path/to/module.rs
+bun run dev -- migrate path/to/module.rs --dir ./migrated-crate --bootstrap
 
 # Run the full end-to-end verified pipeline (interactive human spec-lock gate)
 ANTHROPIC_API_KEY=... bun run dev -- run "Build a verified bounded counter" --dir ./out --mutate
 
 # Start stdio MCP server
 bun run dev -- mcp
+```
+
+## GitHub Action (CI Verification & Spec Mutation Gate)
+
+Fail PRs automatically on failed proofs, tampered spec-locks, or weak AI-written contracts (`WEAK_SPEC`), and attach the Markdown **Verification & TCB Audit Receipt** directly to `$GITHUB_STEP_SUMMARY` (or as a PR comment):
+
+```yaml
+- name: Verify with clad
+  uses: louisglen1/clad@v0.1.0
+  with:
+    crate-dir: ./my-rattle-crate
+    mutate: "true"
+    concurrency: "4"
+    post-pr-comment: "true"
 ```
 
 ## Multi-Provider LLM & Per-Role Model Routing

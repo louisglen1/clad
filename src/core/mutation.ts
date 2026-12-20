@@ -33,6 +33,8 @@ export interface CandidateMutant {
 
 export interface MutationOptions {
   maxMutants?: number;
+  /** Number of parallel sandbox workers for async mutation execution (default: 4). */
+  concurrency?: number;
   /** Optional relative file filter (only mutate files matching this prefix). */
   onlyPathPrefix?: string;
 }
@@ -61,18 +63,15 @@ function walkFiles(dir: string): string[] {
   return out.sort();
 }
 
-/**
- * Parses `data TypeName ... where` blocks in an AnTT file to learn sibling
- * constructors (e.g. `b0`/`b1`, `off`/`on`, `yes`/`no`) for constructor-swap
- * mutation testing.
- */
 function parseAnttDataConstructors(source: string): Map<string, string[]> {
   const byType = new Map<string, string[]>();
   const lines = source.split("\n");
   let currentType: string | null = null;
 
   for (const line of lines) {
-    const dataHeader = line.match(/^data\s+([A-Za-z_][A-Za-z0-9_]*)\b.*\bwhere\b/);
+    const dataHeader = line.match(
+      /^data\s+([A-Za-z_][A-Za-z0-9_]*)\b.*\bwhere\b/
+    );
     if (dataHeader) {
       currentType = dataHeader[1]!;
       byType.set(currentType, []);
@@ -141,8 +140,6 @@ export function generateCandidateMutants(
         }
       }
 
-      // Track which symbols are theorem/proof declarations (type contains `≡`)
-      // so we mutate computational functions, not theorem proofs.
       const proofSymbols = new Set<string>();
       for (const line of lines) {
         const sig = line.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$/);
@@ -155,17 +152,22 @@ export function generateCandidateMutants(
         if (candidates.length >= maxMutants) break;
         const line = lines[i]!;
         const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("--") || trimmed.startsWith("from ") || trimmed.startsWith("use ")) {
+        if (
+          !trimmed ||
+          trimmed.startsWith("--") ||
+          trimmed.startsWith("from ") ||
+          trimmed.startsWith("use ")
+        ) {
           continue;
         }
-        // Only mutate equation lines (`fn pat = rhs`) of non-proof computational defs
-        const eqMatch = line.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s+([^=:]+)=\s*(.+)$/);
+        const eqMatch = line.match(
+          /^([A-Za-z_][A-Za-z0-9_-]*)\s+([^=:]+)=\s*(.+)$/
+        );
         if (!eqMatch) continue;
         const fnName = eqMatch[1]!;
         const rhs = eqMatch[3]!.trim();
         if (proofSymbols.has(fnName) || rhs === "refl") continue;
 
-        // Operator 1: constructor swap on RHS
         for (const [ctor, alt] of siblingMap.entries()) {
           const re = new RegExp(`\\b${ctor}\\b`);
           if (re.test(rhs)) {
@@ -185,7 +187,6 @@ export function generateCandidateMutants(
           }
         }
 
-        // Operator 2: arithmetic op flip on RHS
         if (candidates.length < maxMutants) {
           if (rhs.includes(" + ")) {
             candidates.push({
@@ -208,7 +209,6 @@ export function generateCandidateMutants(
           }
         }
 
-        // Operator 3: Nat literal perturbation
         if (candidates.length < maxMutants && /\bzero\b/.test(rhs)) {
           candidates.push({
             id: `M${seq++}`,
@@ -223,7 +223,40 @@ export function generateCandidateMutants(
     }
 
     if (isRt) {
-      // Skip contract lines (requires / ensures / attributes / ghost / comments)
+      // Collect simple single-line match arms (`pat => expr,`) to enable adjacent arm swapping
+      const matchArms: Array<{ lineIdx: number; lhs: string; rhs: string }> = [];
+      for (let i = 0; i < lines.length; i++) {
+        const m = lines[i]!.match(/^(\s*[^/\n]+?=>\s*)([^,\n{}]+)(,\s*)$/);
+        if (m) {
+          matchArms.push({ lineIdx: i, lhs: m[1]!, rhs: m[2]!.trim() });
+        }
+      }
+      const swappedArmLines = new Set<number>();
+      for (let k = 0; k + 1 < matchArms.length; k++) {
+        if (candidates.length >= maxMutants) break;
+        const a = matchArms[k]!;
+        const b = matchArms[k + 1]!;
+        if (
+          b.lineIdx - a.lineIdx <= 2 &&
+          a.rhs !== b.rhs &&
+          !swappedArmLines.has(a.lineIdx)
+        ) {
+          swappedArmLines.add(a.lineIdx);
+          const orig = lines[a.lineIdx]!;
+          const mutated = `${a.lhs}${b.rhs},`;
+          if (mutated !== orig) {
+            candidates.push({
+              id: `M${seq++}`,
+              relFile: rel,
+              line: a.lineIdx + 1,
+              operator: "match_arm_swap",
+              originalLine: orig,
+              mutatedLine: mutated,
+            });
+          }
+        }
+      }
+
       for (let i = 0; i < lines.length; i++) {
         if (candidates.length >= maxMutants) break;
         const line = lines[i]!;
@@ -277,19 +310,33 @@ export function generateCandidateMutants(
           pushIfChanged("boolean_flip", line.replace(/\bfalse\b/, "true"));
         }
 
-        // Arithmetic flips
-        if (line.includes(" + ")) {
+        // Boundary off-by-one (`+ 1` / `- 1`)
+        if (/\s\+\s1\b/.test(line)) {
+          pushIfChanged("boundary_off_by_one", line.replace(/\s\+\s1\b/, ""));
+        } else if (/\s-\s1\b/.test(line)) {
+          pushIfChanged("boundary_off_by_one", line.replace(/\s-\s1\b/, ""));
+        } else if (line.includes(" + ")) {
           pushIfChanged("arithmetic_flip", line.replace(" + ", " - "));
         } else if (line.includes(" - ")) {
           pushIfChanged("arithmetic_flip", line.replace(" - ", " + "));
         }
 
-        // State-field zeroing (mirrors anthropics/rattle#369 snapshot corruption!)
-        const fieldInit = line.match(/^(\s*[a-z_][a-z0-9_]*\s*:\s*)(?!0\b)([^,{}\n]+)(,\s*)$/);
+        // State-field zeroing (mirrors anthropics/rattle#369 mutation #2!)
+        const fieldInit = line.match(
+          /^(\s*[a-z_][a-z0-9_]*\s*:\s*)(?!0\b)([^,{}\n]+)(,\s*)$/
+        );
         if (fieldInit && !fieldInit[2]!.includes("fn ")) {
+          pushIfChanged("state_zeroing", `${fieldInit[1]}0${fieldInit[3]}`);
+        }
+
+        // State-mutation statement deletion (mirrors anthropics/rattle#369 mutation #3: dropped reset!)
+        const stateAssign = line.match(
+          /^(\s*)([a-z_][a-z0-9_.]*\s*(?:=|\+=|-=)\s*[^=;\n]+;)\s*$/
+        );
+        if (stateAssign && !trimmed.startsWith("let ")) {
           pushIfChanged(
-            "state_zeroing",
-            `${fieldInit[1]}0${fieldInit[3]}`
+            "statement_deletion",
+            `${stateAssign[1]}/* clad-mutant: deleted state update */`
           );
         }
       }
@@ -307,6 +354,24 @@ function collectRtTargets(dir: string): string[] {
   return walkFiles(dir).filter((f) => f.endsWith(".rt") || f.endsWith(".rs"));
 }
 
+async function runSubprocessAsync(
+  cmd: string[],
+  options: { cwd?: string; env?: Record<string, string | undefined> } = {}
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(cmd, {
+    cwd: options.cwd,
+    env: { ...process.env, ...options.env, TERM: "dumb" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
 function verifySnapshotDir(
   config: HarnessConfig,
   sandboxDir: string
@@ -314,8 +379,6 @@ function verifySnapshotDir(
   const rtFiles = collectRtTargets(sandboxDir);
   const rattlePlan = buildRattleProvedCommand(config, sandboxDir);
 
-  // If `.rt` files exist and a full Rattle backend (rattle-run / bazel / docker) is configured,
-  // run the real proved Rattle build on this mutant!
   if (rtFiles.length > 0 && rattlePlan.backend !== "unavailable") {
     const build = runRattleProvedBuild(config, sandboxDir);
     if (!build.passed) {
@@ -346,14 +409,118 @@ function verifySnapshotDir(
   return { passed: true };
 }
 
-/**
- * Runs Spec Mutation Testing ("Contract Coverage Score") on a crate:
- * - Confirms the unmutated crate passes `--no-cache` verification first.
- * - Injects each surgical mutation into an isolated temporary copy of the crate.
- * - Re-runs clean verification:
- *     - Rejected by prover -> KILLED (contract caught the bug!)
- *     - Accepted by prover -> SURVIVED (weak/underspecified contract!)
- */
+async function verifySnapshotDirAsync(
+  config: HarnessConfig,
+  sandboxDir: string
+): Promise<{ passed: boolean; diagnostic?: string }> {
+  const rtFiles = collectRtTargets(sandboxDir);
+  const rattlePlan = buildRattleProvedCommand(config, sandboxDir);
+
+  if (rtFiles.length > 0 && rattlePlan.backend !== "unavailable") {
+    const out = await runSubprocessAsync(rattlePlan.cmd, {
+      cwd: rattlePlan.cwd,
+      env: config.rattleBinPath ? { RATTLE_BIN: config.rattleBinPath } : {},
+    });
+    if (out.exitCode !== 0) {
+      const combined = [out.stdout, out.stderr].filter(Boolean).join("\n");
+      return {
+        passed: false,
+        diagnostic: combined
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(0, 3)
+          .join(" | "),
+      };
+    }
+    return { passed: true };
+  }
+
+  const anttFiles = collectAnttTargets(sandboxDir);
+  if (anttFiles.length === 0) {
+    return {
+      passed: false,
+      diagnostic: "No .antt verification targets found in crate",
+    };
+  }
+  if (!config.anttBinPath || !existsSync(config.anttBinPath)) {
+    return { passed: false, diagnostic: "antt binary not found" };
+  }
+
+  for (const file of anttFiles) {
+    const out = await runSubprocessAsync(
+      [config.anttBinPath, "check", "--no-cache", resolve(file)],
+      { cwd: sandboxDir }
+    );
+    const combined = [out.stdout, out.stderr].filter(Boolean).join("\n");
+    let rejected = 0;
+    let holes = 0;
+    for (const m of combined.matchAll(
+      /(\d+)\s+declaration\(s\)\s+admitted,\s+(\d+)\s+rejected,\s+(\d+)\s+with holes/g
+    )) {
+      rejected += Number(m[2]);
+      holes += Number(m[3]);
+    }
+    if (out.exitCode !== 0 || rejected > 0 || holes > 0) {
+      return {
+        passed: false,
+        diagnostic: combined
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && !l.startsWith("antt: cache:"))
+          .slice(0, 3)
+          .join(" | "),
+      };
+    }
+  }
+  return { passed: true };
+}
+
+function prepareMutantSandbox(absRoot: string, mutant: CandidateMutant): string {
+  const sandbox = mkdtempSync(join(tmpdir(), "clad-mutant-"));
+  cpSync(absRoot, sandbox, {
+    recursive: true,
+    filter: (src) => {
+      const base = src.split("/").pop() ?? "";
+      return (
+        base !== ".git" &&
+        base !== "node_modules" &&
+        base !== ".memorygraph" &&
+        base !== "target"
+      );
+    },
+  });
+  const targetPath = join(sandbox, mutant.relFile);
+  const lines = readFileSync(targetPath, "utf8").split("\n");
+  lines[mutant.line - 1] = mutant.mutatedLine;
+  writeFileSync(targetPath, lines.join("\n"), "utf8");
+  return sandbox;
+}
+
+function summarizeReport(
+  absRoot: string,
+  results: MutantResult[]
+): MutationReport {
+  const killed = results.filter((r) => r.status === "killed").length;
+  const survived = results.filter((r) => r.status === "survived").length;
+  const errors = results.filter((r) => r.status === "error").length;
+  const totalMutants = results.length;
+  const mutationScore = totalMutants > 0 ? killed / totalMutants : null;
+
+  return {
+    crateDir: absRoot,
+    baselinePassed: true,
+    totalMutants,
+    killed,
+    survived,
+    errors,
+    mutationScore,
+    passed: survived === 0 && errors === 0,
+    results,
+  };
+}
+
+/** Synchronous Spec Mutation Testing runner. */
 export function runSpecMutationSuite(
   config: HarnessConfig,
   crateDir: string,
@@ -381,26 +548,9 @@ export function runSpecMutationSuite(
 
   for (const mutant of candidates) {
     const start = Date.now();
-    const sandbox = mkdtempSync(join(tmpdir(), "clad-mutant-"));
+    let sandbox: string | null = null;
     try {
-      cpSync(absRoot, sandbox, {
-        recursive: true,
-        filter: (src) => {
-          const base = src.split("/").pop() ?? "";
-          return (
-            base !== ".git" &&
-            base !== "node_modules" &&
-            base !== ".memorygraph" &&
-            base !== "target"
-          );
-        },
-      });
-
-      const targetPath = join(sandbox, mutant.relFile);
-      const lines = readFileSync(targetPath, "utf8").split("\n");
-      lines[mutant.line - 1] = mutant.mutatedLine;
-      writeFileSync(targetPath, lines.join("\n"), "utf8");
-
+      sandbox = prepareMutantSandbox(absRoot, mutant);
       const check = verifySnapshotDir(config, sandbox);
       results.push({
         id: mutant.id,
@@ -426,27 +576,90 @@ export function runSpecMutationSuite(
         diagnostic: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      rmSync(sandbox, { recursive: true, force: true });
+      if (sandbox) rmSync(sandbox, { recursive: true, force: true });
     }
   }
 
-  const killed = results.filter((r) => r.status === "killed").length;
-  const survived = results.filter((r) => r.status === "survived").length;
-  const errors = results.filter((r) => r.status === "error").length;
-  const totalMutants = results.length;
-  const mutationScore = totalMutants > 0 ? killed / totalMutants : null;
+  return summarizeReport(absRoot, results);
+}
 
-  return {
-    crateDir: absRoot,
-    baselinePassed: true,
-    totalMutants,
-    killed,
-    survived,
-    errors,
-    mutationScore,
-    passed: survived === 0 && errors === 0,
-    results,
+/**
+ * Parallel async Spec Mutation Testing runner using a bounded worker pool
+ * (`concurrency` default: 4) so large mutant suites finish rapidly.
+ */
+export async function runSpecMutationSuiteAsync(
+  config: HarnessConfig,
+  crateDir: string,
+  options: MutationOptions = {}
+): Promise<MutationReport> {
+  const absRoot = resolve(crateDir);
+  const baseline = await verifySnapshotDirAsync(config, absRoot);
+
+  if (!baseline.passed) {
+    return {
+      crateDir: absRoot,
+      baselinePassed: false,
+      totalMutants: 0,
+      killed: 0,
+      survived: 0,
+      errors: 1,
+      mutationScore: null,
+      passed: false,
+      results: [],
+    };
+  }
+
+  const candidates = generateCandidateMutants(absRoot, options);
+  const concurrency = Math.max(1, options.concurrency ?? 4);
+  const results = new Array<MutantResult>(candidates.length);
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= candidates.length) return;
+      const mutant = candidates[idx]!;
+      const start = Date.now();
+      let sandbox: string | null = null;
+      try {
+        sandbox = prepareMutantSandbox(absRoot, mutant);
+        const check = await verifySnapshotDirAsync(config, sandbox);
+        results[idx] = {
+          id: mutant.id,
+          file: mutant.relFile,
+          line: mutant.line,
+          operator: mutant.operator,
+          originalLine: mutant.originalLine.trim(),
+          mutatedLine: mutant.mutatedLine.trim(),
+          status: check.passed ? "survived" : "killed",
+          durationMs: Date.now() - start,
+          diagnostic: check.diagnostic,
+        };
+      } catch (err) {
+        results[idx] = {
+          id: mutant.id,
+          file: mutant.relFile,
+          line: mutant.line,
+          operator: mutant.operator,
+          originalLine: mutant.originalLine.trim(),
+          mutatedLine: mutant.mutatedLine.trim(),
+          status: "error",
+          durationMs: Date.now() - start,
+          diagnostic: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        if (sandbox) rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
   };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () =>
+      worker()
+    )
+  );
+
+  return summarizeReport(absRoot, results);
 }
 
 export function formatMutationMarkdown(report: MutationReport): string {

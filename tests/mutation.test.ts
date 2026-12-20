@@ -7,6 +7,7 @@ import {
   formatMutationMarkdown,
   generateCandidateMutants,
   runSpecMutationSuite,
+  runSpecMutationSuiteAsync,
 } from "../src/core/mutation.ts";
 import {
   formatReceiptMarkdown,
@@ -47,8 +48,14 @@ pub fn admit(score: u32, bar: u32) -> bool
     ensures { result ≡ true }
 {
     let ok = score >= bar;
+    let next = score + 1;
+    state.day_best = 0;
+    let reason = match ok {
+        true => REASON_OK,
+        false => REASON_LIMIT,
+    };
     let snap = Snapshot {
-        day_best: score,
+        day_best: next,
     };
     ok
 }
@@ -57,7 +64,7 @@ pub fn admit(score: u32, bar: u32) -> bool
     );
 
     const mutants = generateCandidateMutants(dir);
-    expect(mutants.length).toBeGreaterThanOrEqual(2);
+    expect(mutants.length).toBeGreaterThanOrEqual(5);
     // Zero mutants may touch specs/ or requires/ensures lines
     expect(mutants.some((m) => m.relFile.startsWith("specs/"))).toBe(false);
     expect(
@@ -67,22 +74,29 @@ pub fn admit(score: u32, bar: u32) -> bool
           m.originalLine.includes("ensures")
       )
     ).toBe(false);
-    // Should include comparison_flip (`>=` -> `>`) and state_zeroing (`day_best: score,` -> `day_best: 0,`)
+    // Covers all key #369-inspired operators
     expect(mutants.some((m) => m.operator === "comparison_flip")).toBe(true);
+    expect(mutants.some((m) => m.operator === "boundary_off_by_one")).toBe(true);
     expect(mutants.some((m) => m.operator === "state_zeroing")).toBe(true);
+    expect(mutants.some((m) => m.operator === "statement_deletion")).toBe(true);
+    expect(mutants.some((m) => m.operator === "match_arm_swap")).toBe(true);
   });
 
-  test("LIVE AnTT: strong contract kills 100% of injected implementation mutants", () => {
-    const config = loadConfig();
-    const dir = makeTempDir();
-    writeFileSync(
-      join(dir, "antt-project.json"),
-      JSON.stringify({ name: "strong_spec_demo", src: "." }),
-      "utf8"
-    );
-    writeFileSync(
-      join(dir, "Lib.antt"),
-      `data Bit : Type 0 where
+  const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+
+  test.skipIf(skipLiveAnttInCi)(
+    "LIVE AnTT (parallel): strong contract kills 100% of injected implementation mutants",
+    async () => {
+      const config = loadConfig();
+      const dir = makeTempDir();
+      writeFileSync(
+        join(dir, "antt-project.json"),
+        JSON.stringify({ name: "strong_spec_demo", src: "." }),
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "Lib.antt"),
+        `data Bit : Type 0 where
   b0 : Bit
   b1 : Bit
 
@@ -101,23 +115,31 @@ spec_flip_b1 : Eq Bit (flip b1) b0
 unfolding flip
 spec_flip_b1 = refl
 `,
-      "utf8"
-    );
+        "utf8"
+      );
 
-    const report = runSpecMutationSuite(config, dir);
-    expect(report.baselinePassed).toBe(true);
-    expect(report.totalMutants).toBe(2);
-    expect(report.killed).toBe(2);
-    expect(report.survived).toBe(0);
-    expect(report.mutationScore).toBe(1);
-    expect(report.passed).toBe(true);
+      const report = await runSpecMutationSuiteAsync(config, dir, {
+        concurrency: 4,
+      });
+      expect(report.baselinePassed).toBe(true);
+      expect(report.totalMutants).toBe(2);
+      expect(report.killed).toBe(2);
+      expect(report.survived).toBe(0);
+      expect(report.mutationScore).toBe(1);
+      expect(report.passed).toBe(true);
 
-    const md = formatMutationMarkdown(report);
-    expect(md).toContain("100.0%");
-    expect(md).toContain("STRONG_SPEC");
-  });
+      const syncReport = runSpecMutationSuite(config, dir);
+      expect(syncReport.mutationScore).toBe(1);
 
-  test("LIVE AnTT: weak contract allows mutants to survive and downgrades receipt to WEAK_SPEC (reproduces #369)", () => {
+      const md = formatMutationMarkdown(report);
+      expect(md).toContain("100.0%");
+      expect(md).toContain("STRONG_SPEC");
+    }
+  );
+
+  test.skipIf(skipLiveAnttInCi)(
+    "LIVE AnTT: weak contract allows mutants to survive and downgrades receipt to WEAK_SPEC (reproduces #369)",
+    () => {
     const config = loadConfig();
     const dir = makeTempDir();
     writeFileSync(
@@ -160,5 +182,6 @@ weak_spec = refl
     const md = formatReceiptMarkdown(receipt);
     expect(md).toContain("WEAK_SPEC");
     expect(md).toContain("WEAK CONTRACT");
-  });
+    }
+  );
 });

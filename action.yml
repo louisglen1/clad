@@ -1,0 +1,98 @@
+name: "clad — Formal Verification & Spec Mutation Check"
+description: "Run deterministic --no-cache Rattle/AnTT verification, Spec-Lock integrity checks, Spec Mutation Coverage, and emit a Verification & TCB Audit Receipt."
+branding:
+  icon: "shield"
+  color: "gray-dark"
+
+inputs:
+  crate-dir:
+    description: "Path to the Rattle/AnTT crate directory to verify"
+    required: false
+    default: "."
+  mutate:
+    description: "Run Spec Mutation Testing (Contract Coverage Score) to detect weak contracts"
+    required: false
+    default: "true"
+  max-mutants:
+    description: "Maximum number of mutants to test when mutate is enabled"
+    required: false
+    default: "25"
+  concurrency:
+    description: "Number of parallel sandbox workers for mutation testing"
+    required: false
+    default: "4"
+  require-spec-lock:
+    description: "Fail if .clad-lock.json is missing"
+    required: false
+    default: "true"
+  rattle-docker-image:
+    description: "Optional x86-64 Linux Docker image providing rattle-run for full .rt proved builds"
+    required: false
+    default: ""
+  antt-bin:
+    description: "Optional explicit path to the antt binary"
+    required: false
+    default: ""
+  post-pr-comment:
+    description: "Post the Markdown Verification & TCB Audit Receipt as a PR comment (requires pull-requests: write)"
+    required: false
+    default: "false"
+
+outputs:
+  verdict:
+    description: "Overall verification verdict (VERIFIED, VERIFIED_WITH_TCB_NOTES, WEAK_SPEC, FAILED, BLOCKED)"
+    value: ${{ steps.verify.outputs.verdict }}
+  receipt-path:
+    description: "Path to the generated Markdown Verification & TCB Audit Receipt"
+    value: ${{ steps.verify.outputs.receipt_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+
+    - name: Install clad dependencies
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: bun install --frozen-lockfile
+
+    - name: Run clad deterministic verification
+      id: verify
+      shell: bash
+      env:
+        CLAD_DOCKER_IMAGE: ${{ inputs.rattle-docker-image }}
+        CLAD_ANTT_BIN: ${{ inputs.antt-bin }}
+      run: |
+        set +e
+        FLAGS=()
+        if [ "${{ inputs.mutate }}" = "true" ]; then
+          FLAGS+=(--mutate --max "${{ inputs.max-mutants }}" --concurrency "${{ inputs.concurrency }}")
+        fi
+        if [ "${{ inputs.require-spec-lock }}" != "true" ]; then
+          FLAGS+=(--no-require-lock)
+        fi
+
+        RECEIPT_MD="${RUNNER_TEMP}/clad-receipt.md"
+        RECEIPT_JSON="${RUNNER_TEMP}/clad-receipt.json"
+
+        bun run --cwd "${{ github.action_path }}" dev -- verify "${{ inputs.crate-dir }}" "${FLAGS[@]}" > "${RECEIPT_MD}"
+        EXIT_CODE=$?
+
+        bun run --cwd "${{ github.action_path }}" dev -- verify "${{ inputs.crate-dir }}" "${FLAGS[@]}" --json > "${RECEIPT_JSON}" || true
+        VERDICT=$(bun -e 'const fs = require("fs"); try { console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).overallVerdict); } catch { console.log("FAILED"); }' "${RECEIPT_JSON}")
+
+        cat "${RECEIPT_MD}" >> "${GITHUB_STEP_SUMMARY}"
+        echo "verdict=${VERDICT}" >> "${GITHUB_OUTPUT}"
+        echo "receipt_path=${RECEIPT_MD}" >> "${GITHUB_OUTPUT}"
+
+        if [ "${{ inputs.post-pr-comment }}" = "true" ] && [ -n "${GITHUB_EVENT_PATH}" ]; then
+          PR_NUM=$(bun -e 'const fs = require("fs"); const e = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); console.log(e.pull_request?.number ?? "");' "${GITHUB_EVENT_PATH}")
+          if [ -n "${PR_NUM}" ] && command -v gh >/dev/null 2>&1; then
+            gh pr comment "${PR_NUM}" --body-file "${RECEIPT_MD}" || true
+          fi
+        fi
+
+        exit "${EXIT_CODE}"

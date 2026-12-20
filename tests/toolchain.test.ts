@@ -63,7 +63,11 @@ describe("Toolchain anti-cheat & live AnTT verification", () => {
     );
   });
 
-  test("runs live antt check --no-cache on valid and invalid AnTT proofs", () => {
+  const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+
+  test.skipIf(skipLiveAnttInCi)(
+    "runs live antt check --no-cache on valid and invalid AnTT proofs",
+    () => {
     const config = loadConfig();
     const status = inspectToolchain(config);
     expect(status.anttPath).not.toBeNull();
@@ -123,5 +127,6 @@ bad b0 = nope
     });
     expect(brokenRes.passed).toBe(false);
     expect(brokenRes.exitCode).not.toBe(0);
-  });
+    }
+  );
 });

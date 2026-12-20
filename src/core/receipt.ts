@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
-import { runSpecMutationSuite } from "./mutation.ts";
+import {
+  runSpecMutationSuite,
+  runSpecMutationSuiteAsync,
+} from "./mutation.ts";
 import { loadSpecLock, verifySpecLock } from "./spec-lock.ts";
 import {
   buildRattleProvedCommand,
@@ -49,6 +52,7 @@ export interface VerifyCrateOptions {
   requireSpecLock?: boolean;
   runMutationChecks?: boolean;
   maxMutants?: number;
+  concurrency?: number;
   securityReview?: SecurityReviewReport | null;
 }
 
@@ -223,6 +227,51 @@ export function verifyCrateAndBuildReceipt(
     mutationCoverage,
     tcbSurface: tcbItems,
     securityReview,
+    overallVerdict,
+  };
+}
+
+/**
+ * Async variant of `verifyCrateAndBuildReceipt` that executes Spec Mutation Testing
+ * in parallel across worker sandboxes (`concurrency`, default 4).
+ */
+export async function verifyCrateAndBuildReceiptAsync(
+  config: HarnessConfig,
+  crateDir: string,
+  options: VerifyCrateOptions = {}
+): Promise<VerificationReceipt> {
+  const base = verifyCrateAndBuildReceipt(config, crateDir, {
+    ...options,
+    runMutationChecks: false,
+  });
+
+  if (
+    !options.runMutationChecks ||
+    base.verification.mode === "unavailable" ||
+    base.verification.exitCode !== 0 ||
+    base.verification.rejectedDeclarations > 0 ||
+    base.verification.holesCount > 0
+  ) {
+    return base;
+  }
+
+  const mutationCoverage = await runSpecMutationSuiteAsync(config, crateDir, {
+    maxMutants: options.maxMutants,
+    concurrency: options.concurrency,
+  });
+
+  let overallVerdict = base.overallVerdict;
+  if (
+    mutationCoverage.survived > 0 &&
+    overallVerdict !== "FAILED" &&
+    overallVerdict !== "BLOCKED"
+  ) {
+    overallVerdict = "WEAK_SPEC";
+  }
+
+  return {
+    ...base,
+    mutationCoverage,
     overallVerdict,
   };
 }

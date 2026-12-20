@@ -52,7 +52,11 @@ describe("Multi-provider LLM routing and fork skill injection", () => {
     expect(roles.securityReviewer.model).toBe("claude-sonnet-4-5");
   });
 
-  test("loads real Rattle and AnTT SKILL.md files from local fork", () => {
+  const skipLocalForkInCi = process.env.CI === "true" && !loadConfig().rattleRepoPath;
+
+  test.skipIf(skipLocalForkInCi)(
+    "loads real Rattle and AnTT SKILL.md files from local fork",
+    () => {
     const config = loadConfig();
     const bundle = loadForkSkills(config, 4000);
     expect(bundle.rattle).not.toBeNull();
@@ -63,5 +67,6 @@ describe("Multi-provider LLM routing and fork skill injection", () => {
     const formatted = formatSkillsForPrompt(bundle);
     expect(formatted).toContain("REFERENCE SKILL: RATTLE");
     expect(formatted).toContain("REFERENCE SKILL: ANTT");
-  });
+    }
+  );
 });

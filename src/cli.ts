@@ -4,12 +4,17 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { loadConfig } from "./core/config.ts";
 import {
+  analyzeRustSource,
+  bootstrapRustDialectCrate,
+  formatMigrationNotesMarkdown,
+} from "./core/migrate.ts";
+import {
   formatMutationMarkdown,
-  runSpecMutationSuite,
+  runSpecMutationSuiteAsync,
 } from "./core/mutation.ts";
 import {
   formatReceiptMarkdown,
-  verifyCrateAndBuildReceipt,
+  verifyCrateAndBuildReceiptAsync,
 } from "./core/receipt.ts";
 import { createSpecLock, unlockSpecsWritable } from "./core/spec-lock.ts";
 import { inspectToolchain, runAnttCheck } from "./core/toolchain.ts";
@@ -24,11 +29,14 @@ Usage:
   clad doctor                                    Inspect discovered Rattle/AnTT fork, skills & LLM config
   clad run "<objective>" --dir <crateDir> [--yes] [--mutate] [--max-iter N] [--max-mutants N] [--out <file>] [--json]
                                                  Run full verified pipeline: Plan -> Spec -> Human Lock -> Prove -> Review -> Receipt
+  clad migrate <file.rs> [--dir <outDir>] [--bootstrap] [--yes] [--mutate] [--json]
+                                                 Analyze Rust code or incrementally port to Rattle (#![dialect(Rust)] or full contracted)
   clad lock <crateDir> [--readonly]              Cryptographically lock specs/ and .rt contracts
   clad unlock <crateDir>                         Restore write permissions on locked specs/
   clad check <path.antt>                         Run deterministic antt check --no-cache
-  clad mutate <crateDir> [--json] [--max N]      Run Spec Mutation Testing (Contract Coverage Score)
-  clad verify <crateDir> [--mutate] [--json] [--no-require-lock]
+  clad mutate <crateDir> [--json] [--max N] [--concurrency N]
+                                                 Run parallel Spec Mutation Testing (Contract Coverage Score)
+  clad verify <crateDir> [--mutate] [--max N] [--concurrency N] [--json] [--no-require-lock]
                                                  Run independent verifier & print Audit Receipt
   clad plan "<objective>"                        Run Planner/Decomposer subagent
   clad mcp                                       Start MCP server over stdio
@@ -60,12 +68,15 @@ function parseIntFlag(args: string[], flag: string, fallback: number): number {
   return fallback;
 }
 
-function collectPositionalArgs(args: string[], flagsWithValues: Set<string>): string[] {
+function collectPositionalArgs(
+  args: string[],
+  flagsWithValues: Set<string>
+): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const tok = args[i]!;
     if (flagsWithValues.has(tok)) {
-      i++; // skip value
+      i++;
       continue;
     }
     if (tok.startsWith("--")) continue;
@@ -80,7 +91,9 @@ async function promptYesNo(question: string): Promise<boolean> {
     output: process.stderr,
   });
   try {
-    const answer = (await rl.question(`${question} [y/N]: `)).trim().toLowerCase();
+    const answer = (await rl.question(`${question} [y/N]: `))
+      .trim()
+      .toLowerCase();
     return answer === "y" || answer === "yes";
   } finally {
     rl.close();
@@ -146,7 +159,9 @@ async function main(): Promise<void> {
           onSpecApproval: async (draft, plan) => {
             console.error("\n--- SPEC REVIEW GATE ---");
             console.error(`Project: ${plan.projectName}`);
-            console.error(`Plain-English Contract Summary:\n${draft.plainEnglishSummary}`);
+            console.error(
+              `Plain-English Contract Summary:\n${draft.plainEnglishSummary}`
+            );
             console.error(
               `Files drafted: ${draft.files.map((f) => f.path).join(", ")}`
             );
@@ -169,7 +184,9 @@ async function main(): Promise<void> {
       );
 
       if (result.status === "rejected_at_spec_gate") {
-        console.error("[clad] Aborted at Spec Review Gate (specs were not locked).");
+        console.error(
+          "[clad] Aborted at Spec Review Gate (specs were not locked)."
+        );
         process.exit(2);
       }
 
@@ -198,6 +215,92 @@ async function main(): Promise<void> {
       process.exit(
         receipt.overallVerdict === "VERIFIED" ||
           receipt.overallVerdict === "VERIFIED_WITH_TCB_NOTES"
+          ? 0
+          : 1
+      );
+    }
+
+    case "migrate": {
+      const rest = args.slice(1);
+      const outDir = getFlagValue(rest, "--dir");
+      const isBootstrap = rest.includes("--bootstrap");
+      const asJson = rest.includes("--json");
+      const autoApprove = rest.includes("--yes");
+      const runMutationChecks = rest.includes("--mutate");
+      const positional = collectPositionalArgs(
+        rest,
+        new Set(["--dir", "--max-iter", "--max-mutants"])
+      );
+      const rustFile = positional[0];
+
+      if (!rustFile) {
+        console.error(
+          "Usage: clad migrate <file.rs> [--dir <outDir>] [--bootstrap] [--yes] [--mutate] [--json]"
+        );
+        process.exit(1);
+      }
+
+      // Analysis-only mode when no --dir is provided
+      if (!outDir) {
+        const analysis = analyzeRustSource(rustFile);
+        console.log(
+          asJson
+            ? JSON.stringify(analysis, null, 2)
+            : formatMigrationNotesMarkdown(analysis.suggestedCrateName, analysis)
+        );
+        return;
+      }
+
+      // Fast deterministic #![dialect(Rust)] bootstrap mode (no LLM needed)
+      if (isBootstrap) {
+        const res = bootstrapRustDialectCrate(rustFile, outDir);
+        console.log(
+          asJson
+            ? JSON.stringify(res, null, 2)
+            : `Bootstrapped #![dialect(Rust)] Rattle crate "${res.crateName}" at ${res.crateDir}\nFiles: ${res.filesWritten.join(", ")}\n\n${formatMigrationNotesMarkdown(res.crateName, res.analysis)}`
+        );
+        return;
+      }
+
+      // Full agentic migration via CentralOrchestrator
+      const analysis = analyzeRustSource(rustFile);
+      const providers = createRoleProviders(config);
+      const orchestrator = new CentralOrchestrator(config, providers);
+      const result = await orchestrator.runPipeline(
+        `Incrementally port Rust module "${analysis.suggestedCrateName}" into formally verified Rattle with tight non-vacuous requires/ensures contracts.`,
+        resolve(outDir),
+        {
+          existingContext: analysis.agentPromptContext,
+          runMutationChecks,
+          onProgress: (stage, message) => {
+            console.error(`[clad:migrate:${stage}] ${message}`);
+          },
+          onSpecApproval: async (draft, plan) => {
+            console.error("\n--- MIGRATION SPEC REVIEW GATE ---");
+            console.error(`Crate: ${plan.projectName}`);
+            console.error(draft.plainEnglishSummary);
+            if (autoApprove) return { approved: true, approvedBy: "cli:--yes" };
+            const approved = await promptYesNo(
+              "Approve and cryptographically lock migrated specifications?"
+            );
+            return { approved, approvedBy: process.env.USER ?? "human" };
+          },
+        }
+      );
+
+      if (result.status !== "completed" || !result.receipt) {
+        console.error(`[clad:migrate] Pipeline ended with status: ${result.status}`);
+        process.exit(1);
+      }
+
+      console.log(
+        asJson
+          ? JSON.stringify(result.receipt, null, 2)
+          : formatReceiptMarkdown(result.receipt)
+      );
+      process.exit(
+        result.receipt.overallVerdict === "VERIFIED" ||
+          result.receipt.overallVerdict === "VERIFIED_WITH_TCB_NOTES"
           ? 0
           : 1
       );
@@ -240,12 +343,18 @@ async function main(): Promise<void> {
     case "mutate": {
       const crateDir = args[1];
       if (!crateDir) {
-        console.error("Usage: clad mutate <crateDir> [--json] [--max N]");
+        console.error(
+          "Usage: clad mutate <crateDir> [--json] [--max N] [--concurrency N]"
+        );
         process.exit(1);
       }
       const asJson = args.includes("--json");
       const maxMutants = parseIntFlag(args, "--max", 25);
-      const report = runSpecMutationSuite(config, crateDir, { maxMutants });
+      const concurrency = parseIntFlag(args, "--concurrency", 4);
+      const report = await runSpecMutationSuiteAsync(config, crateDir, {
+        maxMutants,
+        concurrency,
+      });
       console.log(
         asJson
           ? JSON.stringify(report, null, 2)
@@ -258,7 +367,7 @@ async function main(): Promise<void> {
       const crateDir = args[1];
       if (!crateDir) {
         console.error(
-          "Usage: clad verify <crateDir> [--mutate] [--json] [--no-require-lock]"
+          "Usage: clad verify <crateDir> [--mutate] [--max N] [--concurrency N] [--json] [--no-require-lock]"
         );
         process.exit(1);
       }
@@ -266,10 +375,12 @@ async function main(): Promise<void> {
       const requireSpecLock = !args.includes("--no-require-lock");
       const runMutationChecks = args.includes("--mutate");
       const maxMutants = parseIntFlag(args, "--max", 25);
-      const receipt = verifyCrateAndBuildReceipt(config, crateDir, {
+      const concurrency = parseIntFlag(args, "--concurrency", 4);
+      const receipt = await verifyCrateAndBuildReceiptAsync(config, crateDir, {
         requireSpecLock,
         runMutationChecks,
         maxMutants,
+        concurrency,
       });
       console.log(
         asJson

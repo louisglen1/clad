@@ -12,7 +12,10 @@ Iron-clad multi-agent verification harness, Spec Mutation Tester, and MCP server
 | `src/core/config.ts` | Pluggable multi-fork toolchain discovery (`CLAD_*` env vars, `~/Projects/rattle-clad`, `~/Projects/rattle`, `PATH` prebuilts, Docker) & LLM config |
 | `src/core/spec-lock.ts` | Cryptographic SHA-256 locking (`.clad-lock.json`) of `specs/` and `.rt` contract clauses (`requires`/`ensures`/`#[total]`/`#[never_panics]`/`ghost`) |
 | `src/core/toolchain.ts` | Deterministic runner for `antt` / `antt-core` / `rattle` / `bazel` plus static anti-cheat & TCB scanner |
-| `src/core/mutation.ts` | Spec Mutation Testing engine ("Contract Coverage Score") — injects surgical bugs into implementations in isolated sandboxes to detect weak contracts |
+| `src/core/mutation.ts` | Parallel Spec Mutation Testing engine ("Contract Coverage Score") with `.rt` & `.antt` mutators (`statement_deletion`, `match_arm_swap`, `boundary_off_by_one`, `state_zeroing`, etc.) |
+| `src/core/migrate.ts` | Incremental Rust → Rattle analyzer and `#![dialect(Rust)]` crate bootstrapper (`clad migrate`) |
+| `src/core/skills.ts` | Automatic loader for `skills/rattle/SKILL.md` and `skills/antt/SKILL.md` from discovered Rattle forks |
+| `action.yml` | Reusable composite GitHub Action running `clad verify --mutate` in CI with PR receipt comments |
 | `src/core/receipt.ts` | Independent Verifier & Verification/TCB Audit Receipt generator (JSON + Markdown, including optional Mutation Coverage) |
 | `src/llm/` | Pluggable `LLMProvider` interface + Anthropic native fetch adapter + deterministic Mock provider |
 | `src/orchestrator/` | Central Orchestrator coordinating 4 independent subagents (Planner, Spec Author, Implementer/Prover, System Security Reviewer) |

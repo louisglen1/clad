@@ -7,12 +7,16 @@ import {
 import { z } from "zod";
 import { loadConfig, type HarnessConfig } from "../core/config.ts";
 import {
+  analyzeRustSource,
+  bootstrapRustDialectCrate,
+} from "../core/migrate.ts";
+import {
   formatMutationMarkdown,
-  runSpecMutationSuite,
+  runSpecMutationSuiteAsync,
 } from "../core/mutation.ts";
 import {
   formatReceiptMarkdown,
-  verifyCrateAndBuildReceipt,
+  verifyCrateAndBuildReceiptAsync,
 } from "../core/receipt.ts";
 import {
   createSpecLock,
@@ -40,6 +44,7 @@ const CheckAnttArgs = z.object({
 const MutateSpecsArgs = z.object({
   crateDir: z.string().min(1),
   maxMutants: z.number().int().positive().default(25),
+  concurrency: z.number().int().positive().default(4),
   format: z.enum(["json", "markdown"]).default("markdown"),
 });
 
@@ -48,7 +53,14 @@ const VerifyReceiptArgs = z.object({
   requireSpecLock: z.boolean().default(true),
   runMutationChecks: z.boolean().default(false),
   maxMutants: z.number().int().positive().default(25),
+  concurrency: z.number().int().positive().default(4),
   format: z.enum(["json", "markdown"]).default("markdown"),
+});
+
+const AnalyzeRustMigrationArgs = z.object({
+  rustFilePath: z.string().min(1),
+  bootstrapOutDir: z.string().optional(),
+  crateName: z.string().optional(),
 });
 
 const PlanModuleArgs = z.object({
@@ -69,7 +81,7 @@ export function createCladMcpServer(
       {
         name: "clad_doctor",
         description:
-          "Inspect discovered Rattle/AnTT fork or prebuilt binaries, binary SHA-256 digests, and active verification mode.",
+          "Inspect discovered Rattle/AnTT fork or prebuilt binaries, binary SHA-256 digests, loaded skills, and active verification mode.",
         inputSchema: { type: "object", properties: {} },
       },
       {
@@ -116,13 +128,18 @@ export function createCladMcpServer(
       {
         name: "clad_mutate_specs",
         description:
-          "Run Spec Mutation Testing (Contract Coverage Score): inject surgical bugs into implementations in isolated sandboxes and verify that formal proofs catch them (detecting weak AI-written contracts).",
+          "Run parallel Spec Mutation Testing (Contract Coverage Score): inject surgical bugs into implementations in isolated sandboxes and verify formal proofs catch them.",
         inputSchema: {
           type: "object",
           properties: {
             crateDir: { type: "string", description: "Absolute path to the crate" },
             maxMutants: { type: "number", default: 25 },
-            format: { type: "string", enum: ["json", "markdown"], default: "markdown" },
+            concurrency: { type: "number", default: 4 },
+            format: {
+              type: "string",
+              enum: ["json", "markdown"],
+              default: "markdown",
+            },
           },
           required: ["crateDir"],
         },
@@ -130,7 +147,7 @@ export function createCladMcpServer(
       {
         name: "clad_verify_and_receipt",
         description:
-          "Run independent Spec-Lock verification, static anti-cheat/TCB scanning, --no-cache AnTT checking, and optional Spec Mutation Testing to emit a Verification & TCB Audit Receipt.",
+          "Run independent Spec-Lock verification, static anti-cheat/TCB scanning, --no-cache checking, and optional parallel Spec Mutation Testing to emit a Verification & TCB Audit Receipt.",
         inputSchema: {
           type: "object",
           properties: {
@@ -138,9 +155,31 @@ export function createCladMcpServer(
             requireSpecLock: { type: "boolean", default: true },
             runMutationChecks: { type: "boolean", default: false },
             maxMutants: { type: "number", default: 25 },
-            format: { type: "string", enum: ["json", "markdown"], default: "markdown" },
+            concurrency: { type: "number", default: 4 },
+            format: {
+              type: "string",
+              enum: ["json", "markdown"],
+              default: "markdown",
+            },
           },
           required: ["crateDir"],
+        },
+      },
+      {
+        name: "clad_analyze_rust_migration",
+        description:
+          "Analyze a Rust .rs file for incremental Rattle migration (functions, unsafe/FFI, porting challenges) and optionally bootstrap a #![dialect(Rust)] Rattle crate.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            rustFilePath: { type: "string", description: "Absolute path to .rs file" },
+            bootstrapOutDir: {
+              type: "string",
+              description: "Optional output directory to scaffold a #![dialect(Rust)] Rattle crate",
+            },
+            crateName: { type: "string" },
+          },
+          required: ["rustFilePath"],
         },
       },
       {
@@ -214,8 +253,12 @@ export function createCladMcpServer(
       }
 
       case "clad_mutate_specs": {
-        const { crateDir, maxMutants, format } = MutateSpecsArgs.parse(args);
-        const report = runSpecMutationSuite(config, crateDir, { maxMutants });
+        const { crateDir, maxMutants, concurrency, format } =
+          MutateSpecsArgs.parse(args);
+        const report = await runSpecMutationSuiteAsync(config, crateDir, {
+          maxMutants,
+          concurrency,
+        });
         const text =
           format === "markdown"
             ? formatMutationMarkdown(report)
@@ -232,12 +275,14 @@ export function createCladMcpServer(
           requireSpecLock,
           runMutationChecks,
           maxMutants,
+          concurrency,
           format,
         } = VerifyReceiptArgs.parse(args);
-        const receipt = verifyCrateAndBuildReceipt(config, crateDir, {
+        const receipt = await verifyCrateAndBuildReceiptAsync(config, crateDir, {
           requireSpecLock,
           runMutationChecks,
           maxMutants,
+          concurrency,
         });
         const text =
           format === "markdown"
@@ -249,6 +294,27 @@ export function createCladMcpServer(
             receipt.overallVerdict === "BLOCKED" ||
             receipt.overallVerdict === "WEAK_SPEC",
           content: [{ type: "text", text }],
+        };
+      }
+
+      case "clad_analyze_rust_migration": {
+        const { rustFilePath, bootstrapOutDir, crateName } =
+          AnalyzeRustMigrationArgs.parse(args);
+        if (bootstrapOutDir) {
+          const bootstrapped = bootstrapRustDialectCrate(
+            rustFilePath,
+            bootstrapOutDir,
+            crateName
+          );
+          return {
+            content: [
+              { type: "text", text: JSON.stringify(bootstrapped, null, 2) },
+            ],
+          };
+        }
+        const analysis = analyzeRustSource(rustFilePath);
+        return {
+          content: [{ type: "text", text: JSON.stringify(analysis, null, 2) }],
         };
       }
 
