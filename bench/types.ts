@@ -3,6 +3,7 @@ import { VerificationReceiptSchema } from "../src/core/types.ts";
 
 export const BenchmarkTierSchema = z.enum([
   "tier1_policy",
+  "tier2_arithmetic",
   "tier2_end_to_end",
   "tier3_adversarial",
 ]);

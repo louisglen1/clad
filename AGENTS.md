@@ -10,25 +10,30 @@ Iron-clad multi-agent verification harness, Spec Mutation Tester, and MCP server
 |---|---|
 | `src/core/types.ts` | Zod schemas for module plans, spec-lock manifests, mutation reports, proof budgets, verification receipts, and TCB surface reports |
 | `src/core/config.ts` | Pluggable multi-fork toolchain discovery (`CLAD_*` env vars, `~/Projects/rattle-clad`, `~/Projects/rattle`, `PATH` prebuilts, Docker) & LLM config |
-| `src/core/spec-lock.ts` | Cryptographic SHA-256 locking (`.clad-lock.json`) of `specs/` and `.rt` contract clauses (`requires`/`ensures`/`#[total]`/`#[never_panics]`/`ghost`) |
-| `src/core/toolchain.ts` | Deterministic runner for `antt` / `antt-core` / `rattle` / `bazel` plus static anti-cheat & TCB scanner |
-| `src/core/mutation.ts` | Parallel Spec Mutation Testing engine ("Contract Coverage Score") with `.rt` & `.antt` mutators (`statement_deletion`, `match_arm_swap`, `boundary_off_by_one`, `state_zeroing`, etc.) |
+| `src/core/spec-lock.ts` | Cryptographic SHA-256 locking (`.clad-lock.json`) of `specs/`, project manifests (`**/antt-project.json`, `**/BUILD.bazel`), and `.rt` contract clauses (`requires`/`ensures`/`#[total]`/`#[never_panics]`/`ghost`) |
+| `src/core/toolchain.ts` | Deterministic runner for `antt` (`--no-cache`, opt-in `--allow-holes`, `info --json`) / `antt-core` / `rattle` / `bazel` plus static anti-cheat & TCB scanner |
+| `src/core/mutation.ts` | Parallel Spec Mutation Testing engine ("Contract Coverage Score") with `.rt` & RHS-only cross-file `.antt` mutators (`elim` `↦` arms, constructor swaps, operators, `NO_MUTANTS` status) |
+| `src/core/init.ts` | Canonical AnTT crate scaffolder (`initAnTTCrate`, `clad init`, `clad_init_crate`) |
 | `src/core/migrate.ts` | Incremental Rust → Rattle analyzer and `#![dialect(Rust)]` crate bootstrapper (`clad migrate`) |
-| `src/core/skills.ts` | Automatic loader for `skills/rattle/SKILL.md` and `skills/antt/SKILL.md` from discovered Rattle forks |
+| `src/core/skills.ts` | Automatic loader for `skills/rattle/SKILL.md` and `skills/antt/SKILL.md` from discovered Rattle forks (exposed via `clad_get_skill`) |
+| `bench/` | Deterministic Security Verification Benchmark suite (`types.ts`, `tasks.ts`, `grader.ts`, `runner.ts`, `report.ts`, `cli.ts`, `RESULTS.md`) with 7 tasks & hidden AnTT oracles |
 | `action.yml` | Reusable composite GitHub Action running `clad verify --mutate` in CI with PR receipt comments |
-| `src/core/receipt.ts` | Independent Verifier & Verification/TCB Audit Receipt generator (JSON + Markdown, including optional Mutation Coverage) |
-| `src/llm/` | Pluggable `LLMProvider` interface + Anthropic native fetch adapter + deterministic Mock provider |
+| `src/core/receipt.ts` | Independent Verifier & Verification/TCB Audit Receipt generator (JSON + Markdown, including optional Mutation Coverage & `mutation_inconclusive` TCB notes) |
+| `src/llm/` | Pluggable `LLMProvider` interface + Anthropic/OpenAI/Gemini native fetch adapters + deterministic Mock provider |
 | `src/orchestrator/` | Central Orchestrator coordinating 4 independent subagents (Planner, Spec Author, Implementer/Prover, System Security Reviewer) |
-| `src/cli.ts` | Standalone CLI (`clad doctor | lock | unlock | check | mutate | verify | plan | mcp`) |
-| `src/mcp/server.ts` | MCP stdio server (`clad mcp`) exposing `clad_*` verified workflow tools |
+| `src/cli.ts` | Standalone CLI (`clad doctor | init | run | migrate | lock | unlock | check | mutate | verify | plan | mcp`) |
+| `src/mcp/server.ts` | MCP stdio server (`clad mcp`) exposing 11 `clad_*` verified workflow tools |
 
 ## Commands
 
 ```bash
-bun test                 # Run unit & live AnTT verification + mutation tests
+bun test                 # Run unit, MCP, benchmark & live AnTT verification + mutation tests
 bun run typecheck        # Strict TypeScript check
 bun run dev -- doctor    # Inspect discovered Rattle/AnTT fork & binary hashes
+bun run dev -- init dir  # Scaffold canonical AnTT crate layout
 bun run dev -- mcp       # Start stdio MCP server
+bun run bench list       # List all 7 security benchmark tasks
+bun run bench run --models mock:reference  # Offline self-test of all tasks + hidden oracles
 ```
 
 ---

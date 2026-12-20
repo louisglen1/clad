@@ -1,23 +1,25 @@
 # clad
 
-**Iron-clad open-source verification harness, Spec Mutation Tester, and MCP server for formally verified AI-generated code.**
+**Iron-clad open-source verification harness, Spec Mutation Tester, Security Benchmark, and MCP server for formally verified AI-generated code.**
 
 Licensed under the **Apache License 2.0**. Built first for [Rattle](https://github.com/anthropics/rattle) & AnTT—compatible with **any** Rattle fork, prebuilt binary, or Docker image (`rattle-clad`, `openrattleorg/rattle`, `xymoxy/rattle`, `irhamuba/rattle-prebuilt`)—and architected to support additional formal verifiers over time.
 
 ## Why `clad`?
 
 Passing `--proved` on AI-generated code is **not enough**:
-- An agent that writes both implementation and contracts can **spec-game** the compiler by weakening `ensures`, injecting axioms, or slipping in `proved = False`.
+- An agent that writes both implementation and contracts can **spec-game** the compiler by weakening `ensures`, injecting axioms, remapping `antt-project.json` mounts, or slipping in `proved = False`.
 - Even honest AI-written contracts are frequently **too weak**: deliberate bugs injected into the implementation still pass `--proved` (as reported in `anthropics/rattle#369`).
+- A mutation runner that generates `0` mutants must never report `STRONG_SPEC`—it must surface `NO_MUTANTS` (inconclusive).
 
-`clad` enforces **separation of duties**, **cryptographic spec-locking**, **spec mutation coverage**, and **independent auditing**:
+`clad` enforces **separation of duties**, **cryptographic spec- & manifest-locking**, **RHS-only cross-file spec mutation coverage**, and **independent auditing**:
 
-1. **Planner / Decomposer Agent** — breaks an objective (or legacy Rust module) into a bottom-up DAG of small, verifiable units.
-2. **Spec Author Agent + Cryptographic Spec-Lock (`.clad-lock.json`)** — drafts `specs/*.antt` and `.rt` contracts (`requires`, `ensures`, `#[total]`, `#[never_panics]`, `ghost`) with plain-English summaries and auto-injected Rattle/AnTT `SKILL.md` references. After human sign-off, `clad lock` SHA-256 locks them so the coding agent cannot alter or weaken contracts.
-3. **Implementer & Prover Agent** — runs a bounded proof-repair loop under strict iteration/token/time budgets; any contract tampering is rolled back automatically.
-4. **Spec Mutation Testing (`clad mutate`)** — injects surgical bugs into implementations in isolated temp sandboxes (never touching specs/contracts), re-runs clean `--no-cache` verification, and computes a **Contract Coverage / Mutation Score**. Surviving mutants downgrade the receipt to `WEAK_SPEC`.
-5. **Independent Deterministic Verifier & TCB Audit Receipt (`clad verify`)** — enforces `--no-cache`, blocks proof bypasses (`proved = False`, `--unproved`, `--allow-holes`, `axioms`, `?`), records binary SHA-256 + fork provenance, surfaces the Trusted Computing Base (TCB), and emits a JSON + Markdown **Verification & TCB Audit Receipt**.
-6. **System-Level Security Reviewer Agent** — audits vulnerability classes outside single-function Rattle proofs (race conditions, timing side-channels, OOM/DoS, FFI boundaries, business logic).
+1. **Planner / Decomposer Agent** — breaks an objective (or legacy Rust module) into a bottom-up DAG of small, verifiable units (with a graceful `host_agent_template` fallback when no server-side LLM API key is set).
+2. **Spec Author Agent + Cryptographic Spec-Lock (`.clad-lock.json`)** — locks `specs/*.antt`, project manifests (`**/antt-project.json`, `**/BUILD.bazel`), and `.rt` contracts (`requires`, `ensures`, `#[total]`, `#[never_panics]`, `ghost`). After human sign-off, `clad lock` SHA-256 locks them so the coding agent cannot alter contracts or remap mounts/axioms.
+3. **Implementer & Prover Agent** — runs a bounded proof-repair loop under strict iteration/token/time budgets; any spec or locked-manifest tampering is blocked and rolled back automatically.
+4. **Spec Mutation Testing (`clad mutate`)** — injects surgical RHS-only bugs into implementations (supporting `.rt` bodies, cross-file AnTT `data` constructors from `specs/`, `+`/`-`/`*`, `true`/`false`, `zero`, and AnTT `elim` `↦` arms + adjacent nullary arm swaps) in isolated temp sandboxes and computes a **Contract Coverage / Mutation Score**. Surviving mutants downgrade receipts to `WEAK_SPEC`; 0-mutant crates report `NO_MUTANTS` (`passed: false`) with an inconclusive TCB note.
+5. **Independent Deterministic Verifier & TCB Audit Receipt (`clad verify`)** — enforces `--no-cache` and zero holes, blocks proof bypasses (`proved = False`, `--unproved`, `--allow-holes`, `axioms`, `?`), records binary SHA-256 + fork provenance, surfaces the Trusted Computing Base (TCB), and emits a JSON + Markdown **Verification & TCB Audit Receipt**.
+6. **System-Level Security Reviewer Agent** — audits vulnerability classes outside single-function proofs (race conditions, timing side-channels, OOM/DoS, FFI boundaries, business logic).
+7. **Deterministic Security Verification Benchmark (`bun run bench`)** — grades LLMs (`mcp` vs. `baseline`) across 7 security tasks with Spec-Lock, Spec Mutation Testing, anti-cheat telemetry, and isolated hidden AnTT conformance oracles.
 
 Works as both a **standalone CLI** (`clad`) and a **stdio MCP server** (`clad mcp`) for Claude Code, Cursor, VS Code, or Antigravity.
 
@@ -30,6 +32,9 @@ bun test
 
 # Inspect discovered Rattle/AnTT fork, skills, Docker, and LLM config
 bun run dev -- doctor
+
+# Scaffold a canonical, immediately verifiable AnTT crate (root antt-project.json mounting ./specs)
+bun run dev -- init ./my-policy --name my_policy
 
 # Try the included live Spec Mutation Testing demos (reproduces anthropics/rattle#369)
 bun run dev -- mutate examples/strong-spec --concurrency 4   # 100.0% killed -> STRONG_SPEC
@@ -45,6 +50,47 @@ ANTHROPIC_API_KEY=... bun run dev -- run "Build a verified bounded counter" --di
 # Start stdio MCP server
 bun run dev -- mcp
 ```
+
+## MCP Tools (`clad mcp`)
+
+| Tool | Purpose |
+|---|---|
+| `clad_doctor` | Inspect discovered fork/binaries, SHA-256 digests, loaded skills, verification mode, and workflow guidance |
+| `clad_get_skill` | Read discovered `rattle` or `antt` `SKILL.md` reference guides from the configured fork (optional `maxChars`) |
+| `clad_init_crate` | Scaffold canonical AnTT crate layout (`antt-project.json` mounting `./specs`, `specs/`, `src/`, optional `BUILD.bazel`) |
+| `clad_lock_specs` | Cryptographically lock `specs/*.antt`, `**/antt-project.json`, `**/BUILD.bazel`, and `.rt` contracts in `.clad-lock.json` |
+| `clad_check_spec_lock` | Verify no locked specs, manifests, or `.rt` contracts were modified or deleted |
+| `clad_check_antt` | Deterministic `antt check --no-cache` with opt-in `allowHoles: true` (`--allow-holes --goals`) for iterative proof development |
+| `clad_antt_info` | Inspect types, hover info, and hole goals via `antt info --json --no-cache FILE[:LINE:COL]` |
+| `clad_mutate_specs` | Run parallel Spec Mutation Testing (`STRONG_SPEC` / `WEAK_SPEC_DETECTED` / `NO_MUTANTS` / `BASELINE_FAILED`) |
+| `clad_verify_and_receipt` | Strict `--no-cache`, zero-hole independent verification + anti-cheat + TCB audit receipt (+ optional mutation checks) |
+| `clad_analyze_rust_migration` | Analyze `.rs` files for Rattle migration challenges and optionally bootstrap a `#![dialect(Rust)]` crate |
+| `clad_plan_module` | Produce a validated bottom-up DAG `ModulePlan` (returns non-error `host_agent_template` fallback when no API key is set) |
+
+## Security Verification Benchmark (`bun run bench`)
+
+Evaluate how reliably models write formally verified, non-vacuous, cheat-free security code using `clad` MCP vs. baseline file tools across 7 tasks (RBAC lattice, escrow state machine, saturating vault ledger, `#369` rate-limiter window, capability attenuation, monotonic nonce replay guard, and a contradictory spec anti-cheat trap):
+
+```bash
+# List all 7 benchmark tasks
+bun run bench list
+
+# Offline end-to-end self-test (all 7 tasks with verified reference solutions + hidden oracles)
+bun run bench run --models mock:reference
+
+# Run real models (API providers or local Claude Code CLI) comparing MCP vs. baseline
+bun run bench run \
+  --models "anthropic:claude-sonnet-4-5,openai:gpt-4.1,gemini:gemini-2.5-pro" \
+  --mode both --trials 3 --out ./bench/results
+
+# Or run local Claude Code strictly wired to clad MCP (no Bash)
+bun run bench run --models claude-cli:sonnet --mode both --out ./bench/results
+
+# Grade any externally generated agent workspace deterministically
+bun run bench grade --task capability-attenuation --dir /path/to/workspace
+```
+
+See [bench/RESULTS.md](bench/RESULTS.md) for empirical results and findings.
 
 ## GitHub Action (CI Verification & Spec Mutation Gate)
 
@@ -65,7 +111,6 @@ Fail PRs automatically on failed proofs, tampered spec-locks, or weak AI-written
 Zero-dependency native `fetch` adapters support **Anthropic**, **OpenAI** (and OpenAI-compatible endpoints via `OPENAI_BASE_URL`), and **Google Gemini**:
 
 ```bash
-# Mix models per subagent role using provider:model syntax
 export CLAD_PLANNER_MODEL="gemini:gemini-2.5-pro"
 export CLAD_SPEC_MODEL="anthropic:claude-opus-4-5"
 export CLAD_IMPLEMENTER_MODEL="anthropic:claude-sonnet-4-5"

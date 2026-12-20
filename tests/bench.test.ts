@@ -37,7 +37,7 @@ const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
 
 describe("clad Security Verification Benchmark harness", () => {
   test.skipIf(skipLiveAnttInCi)(
-    "LIVE AnTT + MCP: mock:reference achieves 100% pass, STRONG_SPEC, and hidden oracle pass across all 4 tasks",
+    "LIVE AnTT + MCP: mock:reference achieves 100% pass, STRONG_SPEC, and hidden oracle pass across all benchmark tasks",
     async () => {
       const config = loadConfig();
       const runId = "test-ref-run";
