@@ -1,0 +1,21 @@
+-- Strong specification example: every behavior of `flip` is pinned down.
+-- Run: `bun run dev -- mutate examples/strong-spec` -> 100% killed (STRONG_SPEC)
+
+data Bit : Type 0 where
+  b0 : Bit
+  b1 : Bit
+
+data Eq (A : Type 0) (x : A) : A → Type 0 where
+  refl : Eq A x x
+
+flip : Bit → Bit
+flip b0 = b1
+flip b1 = b0
+
+spec_flip_b0 : Eq Bit (flip b0) b1
+unfolding flip
+spec_flip_b0 = refl
+
+spec_flip_b1 : Eq Bit (flip b1) b0
+unfolding flip
+spec_flip_b1 = refl

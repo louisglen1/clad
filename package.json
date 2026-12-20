@@ -1,0 +1,29 @@
+{
+  "name": "clad",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Iron-clad open-source verification harness, spec mutation tester, and MCP server for formally verified AI-generated code (Rattle & AnTT)",
+  "type": "module",
+  "main": "src/index.ts",
+  "bin": {
+    "clad": "src/cli.ts"
+  },
+  "scripts": {
+    "dev": "bun run src/cli.ts",
+    "mcp": "bun run src/cli.ts mcp",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build": "bun build src/cli.ts --compile --outfile dist/clad"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env
+.env.local
+.DS_Store
+
+# Project-scoped MemoryGraph runtime artifacts (portable snapshots tracked in .memorygraph/snapshot.json)
+.memorygraph/tool/
+.memorygraph/bin/
+.memorygraph/*.falkor
+.memorygraph/*.falkor.*
+.memorygraph/*.db
+.memorygraph/*.db-wal
+.memorygraph/*.db-shm
+.memorygraph/*.db-journal

@@ -1,0 +1,210 @@
+{
+  "format_version": "2.0",
+  "export_version": "1.0",
+  "export_date": "2026-12-20T12:45:09.152Z",
+  "backend_type": "falkordblite",
+  "memory_count": 6,
+  "relationship_count": 5,
+  "memories": [
+    {
+      "id": "f1b2aa99-c2b9-4254-9948-04e5ada01ae6",
+      "type": "solution",
+      "title": "Built Spec Mutation Testing (Contract Coverage Score) and Multi-Fork Backend Discovery",
+      "content": "Added src/core/mutation.ts (clad mutate, clad verify --mutate, MCP clad_mutate_specs) to directly solve weak AI-written contracts passing --proved (validated by anthropics/rattle#369 and #355). Generates surgical single-line implementation mutations without touching specs/ or requires/ensures clauses, runs isolated --no-cache verification per mutant, computes mutationScore, and downgrades Audit Receipt verdict to WEAK_SPEC if mutants survive. Also upgraded src/core/config.ts for multi-fork discovery (CLAD_*, rattle-clad, rattle, PATH prebuilts, Docker) with forkSource provenance in receipts. Verified with 9/9 passing tests (53 assertions) including live AnTT strong-spec (100% killed) vs weak-spec (0% killed, WEAK_SPEC) tests.",
+      "summary": null,
+      "tags": [
+        "clad",
+        "mutation",
+        "verifier",
+        "mcp",
+        "architecture"
+      ],
+      "importance": 0.95,
+      "confidence": 0.8,
+      "created_at": "2026-12-20T12:44:28.031Z",
+      "updated_at": "2026-12-20T12:44:28.032Z",
+      "version": 1
+    },
+    {
+      "id": "a71f5412-1ba9-4951-8e7d-1eb3057e25d8",
+      "type": "solution",
+      "title": "Strategic Decision: Open-source rattle-harness under Apache 2.0",
+      "content": "Pivoted rattle-harness from proprietary/private to Apache 2.0 open source because the Rattle and AI formal-verification ecosystem is very greenfield. Keeping rattle-harness open maximizes community momentum, early adoption, and enterprise auditability while staying cleanly decoupled in its own repo separate from the maintained Rattle compiler fork.",
+      "summary": null,
+      "tags": [
+        "rattle-harness",
+        "architecture",
+        "decision"
+      ],
+      "importance": 0.95,
+      "confidence": 0.8,
+      "created_at": "2026-12-19T15:56:23.332Z",
+      "updated_at": "2026-12-19T15:56:23.333Z",
+      "version": 1
+    },
+    {
+      "id": "de9427c9-20ce-42cd-b1cc-4e3338da95b3",
+      "type": "solution",
+      "title": "v1 Architecture: Central Orchestrator + Specialized Subagents + Spec-Lock",
+      "content": "v1 focuses on core Rattle-dependent components: (1) Planner/Decomposer breaking work into bottom-up verifiable modules, (2) Spec Author drafting requires/ensures + plain-English contracts locked read-only via SHA-256 SpecLock after human approval, (3) Implementer/Prover running bounded proof-repair loops, (4) Deterministic Independent Verifier enforcing --no-cache and zero anti-cheat escapes (no --unproved, proved=False, axioms, --allow-holes) + TCB Audit Receipt, and (5) System-Level Security Reviewer covering system/cross-module risks beyond single-function proofs (race conditions, timing side-channels, OOM/DoS, business logic). Deferred to v2: differential fuzzing, C++ migration, and npm-like Verified Module Registry.",
+      "summary": null,
+      "tags": [
+        "rattle-harness",
+        "orchestrator",
+        "spec-lock",
+        "verifier",
+        "security-review",
+        "decision"
+      ],
+      "importance": 0.95,
+      "confidence": 0.8,
+      "created_at": "2026-12-19T15:46:49.105Z",
+      "updated_at": "2026-12-19T15:46:49.106Z",
+      "version": 1
+    },
+    {
+      "id": "5e605c5b-d2dc-494e-b353-27e66140f95f",
+      "type": "project",
+      "title": "clad: Open-Source Iron-Clad Formal Verification Harness & MCP Server",
+      "content": "Rebranded from rattle-harness to clad at /Users/louisglen/Projects/clad (Apache 2.0 open source). Brand separates the verifier-agnostic harness (clad) from our maintained Rattle fork (rattle-clad), avoiding naming collision with pandalee99/rattle-harness. Supports any Rattle/AnTT fork or prebuilt binary (rattle-clad, openrattleorg/rattle, xymoxy/rattle, irhamuba/rattle-prebuilt, Docker) via CLAD_* env vars, local forks, or PATH discovery.",
+      "summary": null,
+      "tags": [
+        "clad",
+        "orchestrator",
+        "mcp",
+        "architecture"
+      ],
+      "importance": 0.95,
+      "confidence": 0.8,
+      "created_at": "2026-12-19T15:46:37.959Z",
+      "updated_at": "2026-12-20T12:44:17.945Z",
+      "version": 1
+    },
+    {
+      "id": "3c61cc29-14c6-492d-b202-43c4908a942f",
+      "type": "solution",
+      "title": "v0.1.0 Working Slice: Core Engine, Orchestrator, CLI, MCP Server, Live AnTT Tests",
+      "content": "Built first working slice of rattle-harness in TypeScript + Bun: src/core/{types,config,spec-lock,toolchain,receipt}.ts, src/llm/{provider,anthropic}.ts, src/orchestrator/{prompts,orchestrator}.ts, src/cli.ts, and src/mcp/server.ts. Verified tsc --noEmit (0 errors), 6/6 bun tests (32 assertions including cryptographic Spec-Lock anti-spec-gaming rollback, static anti-cheat/TCB scanning, and live antt check --no-cache), and rattle-harness doctor detecting local antt binary.",
+      "summary": null,
+      "tags": [
+        "rattle-harness",
+        "orchestrator",
+        "spec-lock",
+        "verifier",
+        "mcp",
+        "cli"
+      ],
+      "importance": 0.9,
+      "confidence": 0.8,
+      "created_at": "2026-12-19T15:54:12.248Z",
+      "updated_at": "2026-12-19T15:54:12.249Z",
+      "version": 1
+    },
+    {
+      "id": "cb55629f-54bf-4403-9a2f-d70126c70109",
+      "type": "code_pattern",
+      "title": "Avoid MCP SDK McpServer.tool() tsc OOM; require antt-project.json for antt check",
+      "content": "Two verified engineering patterns: (1) @modelcontextprotocol/sdk@1.32 McpServer.tool() triggers deep Zod v3/v4 conditional-type recursion that OOMs tsc at 4GB heap; use low-level Server with ListToolsRequestSchema/CallToolRequestSchema + JSON Schema inputSchema + Zod runtime parsing for <1s typechecks. (2) antt check requires an antt-project.json manifest (e.g. {\"name\":\"...\",\"src\":\".\"}) and Lib.antt module layout, otherwise it returns NoModule with 0 checked declarations.",
+      "summary": null,
+      "tags": [
+        "rattle-harness",
+        "mcp",
+        "verifier",
+        "pattern",
+        "fix"
+      ],
+      "importance": 0.8,
+      "confidence": 0.8,
+      "created_at": "2026-12-19T15:54:33.109Z",
+      "updated_at": "2026-12-19T15:54:33.110Z",
+      "version": 1
+    }
+  ],
+  "relationships": [
+    {
+      "from_memory_id": "f1b2aa99-c2b9-4254-9948-04e5ada01ae6",
+      "to_memory_id": "5e605c5b-d2dc-494e-b353-27e66140f95f",
+      "type": "BUILDS_ON",
+      "properties": {
+        "strength": 0.95,
+        "confidence": 0.8,
+        "evidence_count": 1,
+        "success_rate": null,
+        "created_at": "2026-12-20T12:45:09.149Z",
+        "last_validated": "2026-12-20T12:45:09.149Z",
+        "validation_count": 0,
+        "counter_evidence_count": 0,
+        "valid_from": "2026-12-20T12:44:57.915Z",
+        "recorded_at": "2026-12-20T12:44:57.915Z"
+      }
+    },
+    {
+      "from_memory_id": "a71f5412-1ba9-4951-8e7d-1eb3057e25d8",
+      "to_memory_id": "5e605c5b-d2dc-494e-b353-27e66140f95f",
+      "type": "BUILDS_ON",
+      "properties": {
+        "strength": 0.95,
+        "confidence": 0.8,
+        "evidence_count": 1,
+        "success_rate": null,
+        "created_at": "2026-12-20T12:45:09.150Z",
+        "last_validated": "2026-12-20T12:45:09.150Z",
+        "validation_count": 0,
+        "counter_evidence_count": 0,
+        "valid_from": "2026-12-19T15:56:47.221Z",
+        "recorded_at": "2026-12-19T15:56:47.221Z"
+      }
+    },
+    {
+      "from_memory_id": "de9427c9-20ce-42cd-b1cc-4e3338da95b3",
+      "to_memory_id": "5e605c5b-d2dc-494e-b353-27e66140f95f",
+      "type": "BUILDS_ON",
+      "properties": {
+        "strength": 0.95,
+        "confidence": 0.8,
+        "evidence_count": 1,
+        "success_rate": null,
+        "created_at": "2026-12-20T12:45:09.151Z",
+        "last_validated": "2026-12-20T12:45:09.151Z",
+        "validation_count": 0,
+        "counter_evidence_count": 0,
+        "valid_from": "2026-12-19T15:47:14.829Z",
+        "recorded_at": "2026-12-19T15:47:14.829Z"
+      }
+    },
+    {
+      "from_memory_id": "3c61cc29-14c6-492d-b202-43c4908a942f",
+      "to_memory_id": "de9427c9-20ce-42cd-b1cc-4e3338da95b3",
+      "type": "BUILDS_ON",
+      "properties": {
+        "strength": 0.95,
+        "confidence": 0.8,
+        "evidence_count": 1,
+        "success_rate": null,
+        "created_at": "2026-12-20T12:45:09.151Z",
+        "last_validated": "2026-12-20T12:45:09.151Z",
+        "validation_count": 0,
+        "counter_evidence_count": 0,
+        "valid_from": "2026-12-19T15:54:59.308Z",
+        "recorded_at": "2026-12-19T15:54:59.308Z"
+      }
+    },
+    {
+      "from_memory_id": "cb55629f-54bf-4403-9a2f-d70126c70109",
+      "to_memory_id": "3c61cc29-14c6-492d-b202-43c4908a942f",
+      "type": "RELATED_TO",
+      "properties": {
+        "strength": 0.9,
+        "confidence": 0.8,
+        "evidence_count": 1,
+        "success_rate": null,
+        "created_at": "2026-12-20T12:45:09.151Z",
+        "last_validated": "2026-12-20T12:45:09.151Z",
+        "validation_count": 0,
+        "counter_evidence_count": 0,
+        "valid_from": "2026-12-19T15:55:14.520Z",
+        "recorded_at": "2026-12-19T15:55:14.520Z"
+      }
+    }
+  ]
+}

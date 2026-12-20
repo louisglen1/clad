@@ -1,0 +1,17 @@
+-- Weak specification example (reproduces anthropics/rattle#369):
+-- The proof passes `--no-cache`, yet bugs injected into `flip` STILL PASS!
+-- Run: `bun run dev -- mutate examples/weak-spec` -> 0% killed (WEAK_SPEC_DETECTED)
+
+data Bit : Type 0 where
+  b0 : Bit
+  b1 : Bit
+
+data Eq (A : Type 0) (x : A) : A → Type 0 where
+  refl : Eq A x x
+
+flip : Bit → Bit
+flip b0 = b1
+flip b1 = b0
+
+weak_spec : Eq Bit (flip b0) (flip b0)
+weak_spec = refl
