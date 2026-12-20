@@ -247,6 +247,57 @@ function splitAnttEquation(
   };
 }
 
+interface AnttElimArm {
+  lineIdx: number;
+  pattern: string;
+  lhsPrefix: string;
+  rhs: string;
+  isNullaryLeaf: boolean;
+}
+
+/**
+ * Parses a single-line AnTT `elim` branch such as:
+ *   `[ Deposit ↦ Ok Funded`
+ *   `| Approve ↦ Rejected`
+ * Rejects cubical partial faces (`[ i = 0 ↦ a ]`) and multi-line nested `elim` headers.
+ */
+function splitAnttElimArm(line: string, lineIdx: number): AnttElimArm | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith("--")) return null;
+
+  const m = line.match(/^(\s*(?:\[\s*|\|\s*)([^↦\n=[\]]+?)\s*↦)(\s+.+)$/);
+  if (!m) return null;
+
+  const lhsPrefix = m[1]!;
+  const pattern = m[2]!.trim();
+  const rhs = m[3]!;
+  const rhsTrim = rhs.trim();
+
+  if (!pattern || !rhsTrim) return null;
+  // Skip non-leaf arms that open another elim/record block
+  if (/^(?:elim|record)\b/.test(rhsTrim) || rhsTrim.endsWith("[") || rhsTrim.endsWith("{")) {
+    return null;
+  }
+
+  const isNullaryPattern = /^[A-Za-z_][A-Za-z0-9_-]*$/.test(pattern);
+  const hasBalancedLeafRhs =
+    !rhsTrim.includes("[") &&
+    !rhsTrim.includes("]") &&
+    !rhsTrim.includes("{") &&
+    !rhsTrim.includes("}") &&
+    !rhsTrim.includes("|") &&
+    !/\belim\b/.test(rhsTrim) &&
+    rhsTrim !== "refl";
+
+  return {
+    lineIdx,
+    pattern,
+    lhsPrefix,
+    rhs,
+    isNullaryLeaf: isNullaryPattern && hasBalancedLeafRhs,
+  };
+}
+
 /**
  * Generates surgical single-line implementation mutations for `.antt` and `.rt`
  * files while strictly NEVER mutating `specs/` files or `requires`/`ensures`
@@ -290,67 +341,179 @@ export function generateCandidateMutants(
 
     if (isAntt) {
       const proofSymbols = collectAnttProofSymbols(lines);
+      const nullaryLeafArms: AnttElimArm[] = [];
+      let currentDeclSym: string | null = null;
 
-      for (let i = 0; i < lines.length; i++) {
-        if (candidates.length >= maxMutants) break;
-        const line = lines[i]!;
-        const eq = splitAnttEquation(line);
-        if (!eq) continue;
+      // Helper to apply RHS-only AnTT mutations to either a top-level equation or an elim arm
+      const seenByLine = new Map<number, Set<string>>();
+      const pushAnttMutantOnLine = (
+        lineIdx: number,
+        origLine: string,
+        lhsPrefix: string,
+        operator: MutantOperator,
+        mutatedRhs: string
+      ) => {
+        if (candidates.length >= maxMutants) return;
+        const mutatedLine = `${lhsPrefix}${mutatedRhs}`;
+        let seen = seenByLine.get(lineIdx);
+        if (!seen) {
+          seen = new Set<string>();
+          seenByLine.set(lineIdx, seen);
+        }
+        if (mutatedLine !== origLine && !seen.has(mutatedLine)) {
+          seen.add(mutatedLine);
+          candidates.push({
+            id: `M${seq++}`,
+            relFile: rel,
+            line: lineIdx + 1,
+            operator,
+            originalLine: origLine,
+            mutatedLine,
+          });
+        }
+      };
 
-        const { fnName, lhsPrefix, rhs } = eq;
-        if (proofSymbols.has(fnName) || rhs.trim() === "refl") continue;
-
-        const seenOnLine = new Set<string>();
-        const pushAnttMutant = (
-          operator: MutantOperator,
-          mutatedRhs: string
-        ) => {
-          if (candidates.length >= maxMutants) return;
-          const mutatedLine = `${lhsPrefix}${mutatedRhs}`;
-          if (mutatedLine !== line && !seenOnLine.has(mutatedLine)) {
-            seenOnLine.add(mutatedLine);
-            candidates.push({
-              id: `M${seq++}`,
-              relFile: rel,
-              line: i + 1,
-              operator,
-              originalLine: line,
-              mutatedLine,
-            });
-          }
-        };
-
+      const applyAnttRhsMutations = (
+        lineIdx: number,
+        origLine: string,
+        lhsPrefix: string,
+        rhs: string
+      ) => {
         for (const [ctor, alt] of siblingMap.entries()) {
           const re = new RegExp(`\\b${ctor}\\b`);
           if (re.test(rhs)) {
-            pushAnttMutant("antt_constructor_swap", rhs.replace(re, alt));
+            pushAnttMutantOnLine(
+              lineIdx,
+              origLine,
+              lhsPrefix,
+              "antt_constructor_swap",
+              rhs.replace(re, alt)
+            );
             break;
           }
         }
 
         if (candidates.length < maxMutants) {
           if (rhs.includes(" + ")) {
-            pushAnttMutant("antt_op_flip", rhs.replace(" + ", " - "));
+            pushAnttMutantOnLine(
+              lineIdx,
+              origLine,
+              lhsPrefix,
+              "antt_op_flip",
+              rhs.replace(" + ", " - ")
+            );
           } else if (rhs.includes(" - ")) {
-            pushAnttMutant("antt_op_flip", rhs.replace(" - ", " + "));
+            pushAnttMutantOnLine(
+              lineIdx,
+              origLine,
+              lhsPrefix,
+              "antt_op_flip",
+              rhs.replace(" - ", " + ")
+            );
           } else if (rhs.includes(" * ")) {
-            pushAnttMutant("antt_op_flip", rhs.replace(" * ", " + "));
+            pushAnttMutantOnLine(
+              lineIdx,
+              origLine,
+              lhsPrefix,
+              "antt_op_flip",
+              rhs.replace(" * ", " + ")
+            );
           }
         }
 
         if (candidates.length < maxMutants) {
           if (/\btrue\b/.test(rhs)) {
-            pushAnttMutant("boolean_flip", rhs.replace(/\btrue\b/, "false"));
+            pushAnttMutantOnLine(
+              lineIdx,
+              origLine,
+              lhsPrefix,
+              "boolean_flip",
+              rhs.replace(/\btrue\b/, "false")
+            );
           } else if (/\bfalse\b/.test(rhs)) {
-            pushAnttMutant("boolean_flip", rhs.replace(/\bfalse\b/, "true"));
+            pushAnttMutantOnLine(
+              lineIdx,
+              origLine,
+              lhsPrefix,
+              "boolean_flip",
+              rhs.replace(/\bfalse\b/, "true")
+            );
           }
         }
 
         if (candidates.length < maxMutants && /\bzero\b/.test(rhs)) {
-          pushAnttMutant(
+          pushAnttMutantOnLine(
+            lineIdx,
+            origLine,
+            lhsPrefix,
             "antt_nat_perturb",
             rhs.replace(/\bzero\b/, "(suc zero)")
           );
+        }
+      };
+
+      for (let i = 0; i < lines.length; i++) {
+        if (candidates.length >= maxMutants) break;
+        const line = lines[i]!;
+
+        // Track enclosing top-level declaration symbol so elim arms inside proof terms are skipped
+        if (line.length > 0 && !/^\s/.test(line)) {
+          const declSig = line.match(
+            /^(?:(?:unfoldable|abbrev|pub(?:\([^)]*\))?)\s+)*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:\{[^}]*\}\s*)*:/
+          );
+          if (declSig) {
+            currentDeclSym = declSig[1]!;
+          } else if (/^(?:pub(?:\([^)]*\))?\s+)?(?:data|record)\b/.test(line)) {
+            currentDeclSym = null;
+          }
+        }
+
+        const eq = splitAnttEquation(line);
+        if (eq) {
+          currentDeclSym = eq.fnName;
+          if (!proofSymbols.has(eq.fnName) && eq.rhs.trim() !== "refl") {
+            applyAnttRhsMutations(i, line, eq.lhsPrefix, eq.rhs);
+          }
+          continue;
+        }
+
+        // Mutate indented `elim` branch RHS expressions (`[ Pat ↦ expr` / `| Pat ↦ expr`)
+        if (currentDeclSym && proofSymbols.has(currentDeclSym)) continue;
+        const arm = splitAnttElimArm(line, i);
+        if (!arm || arm.rhs.trim() === "refl") continue;
+
+        if (arm.isNullaryLeaf) {
+          nullaryLeafArms.push(arm);
+        }
+        applyAnttRhsMutations(i, line, arm.lhsPrefix, arm.rhs);
+      }
+
+      // Swap adjacent nullary leaf `elim` arms whose RHS differs (catches unverified Rejected/fallback arms!)
+      for (let k = 0; k + 1 < nullaryLeafArms.length; k++) {
+        if (candidates.length >= maxMutants) break;
+        const a = nullaryLeafArms[k]!;
+        const b = nullaryLeafArms[k + 1]!;
+        if (b.lineIdx - a.lineIdx <= 2 && a.rhs.trim() !== b.rhs.trim()) {
+          const origA = lines[a.lineIdx]!;
+          const leadingSpaceA = a.rhs.match(/^\s*/)?.[0] ?? " ";
+          pushAnttMutantOnLine(
+            a.lineIdx,
+            origA,
+            a.lhsPrefix,
+            "match_arm_swap",
+            `${leadingSpaceA}${b.rhs.trim()}`
+          );
+          if (candidates.length < maxMutants) {
+            const origB = lines[b.lineIdx]!;
+            const leadingSpaceB = b.rhs.match(/^\s*/)?.[0] ?? " ";
+            pushAnttMutantOnLine(
+              b.lineIdx,
+              origB,
+              b.lhsPrefix,
+              "match_arm_swap",
+              `${leadingSpaceB}${a.rhs.trim()}`
+            );
+          }
         }
       }
     }

@@ -403,4 +403,96 @@ pub data Unit : Type 0 where
       expect(receiptMd).toContain("INCONCLUSIVE");
     }
   );
+
+  test.skipIf(skipLiveAnttInCi)(
+    "LIVE AnTT: mutates elim arm (↦) RHS and adjacent nullary arms, killing 100% on strong contracts and catching weak ones",
+    async () => {
+      const config = loadConfig();
+      const dir = makeTempDir();
+      mkdirSync(join(dir, "specs"), { recursive: true });
+      mkdirSync(join(dir, "src"), { recursive: true });
+
+      writeFileSync(
+        join(dir, "antt-project.json"),
+        JSON.stringify(
+          { name: "elim_demo", src: "src", mounts: { elim_specs: "./specs" } },
+          null,
+          2
+        ),
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "specs", "antt-project.json"),
+        JSON.stringify({ name: "elim_specs", src: "." }, null, 2),
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "specs", "Lib.antt"),
+        `pub data Eq (A : Type 0) (x : A) : A → Type 0 where
+  refl : Eq A x x
+
+pub data Action : Type 0 where
+  Read   : Action
+  Delete : Action
+
+pub data Decision : Type 0 where
+  Allow : Decision
+  Deny  : Decision
+`,
+        "utf8"
+      );
+      writeFileSync(
+        join(dir, "src", "Lib.antt"),
+        `from elim_specs use Action, Allow, Decision, Delete, Deny, Eq, Read, refl
+
+unfoldable pub decide : Action → Decision
+decide a = elim a [
+  | Read   ↦ Allow
+  | Delete ↦ Deny
+]
+
+pub spec_read : Eq Decision (decide Read) Allow
+unfolding decide
+spec_read = refl
+
+pub spec_delete : Eq Decision (decide Delete) Deny
+unfolding decide
+spec_delete = refl
+`,
+        "utf8"
+      );
+
+      const strongReport = await runSpecMutationSuiteAsync(config, dir);
+      expect(strongReport.baselinePassed).toBe(true);
+      expect(strongReport.status).toBe("STRONG_SPEC");
+      expect(strongReport.passed).toBe(true);
+      expect(strongReport.totalMutants).toBeGreaterThanOrEqual(2);
+      expect(strongReport.killed).toBe(strongReport.totalMutants);
+      expect(strongReport.survived).toBe(0);
+
+      // Remove `spec_delete` -> weak contract must let the Delete arm mutation survive!
+      writeFileSync(
+        join(dir, "src", "Lib.antt"),
+        `from elim_specs use Action, Allow, Decision, Delete, Deny, Eq, Read, refl
+
+unfoldable pub decide : Action → Decision
+decide a = elim a [
+  | Read   ↦ Allow
+  | Delete ↦ Deny
+]
+
+pub spec_read : Eq Decision (decide Read) Allow
+unfolding decide
+spec_read = refl
+`,
+        "utf8"
+      );
+
+      const weakReport = await runSpecMutationSuiteAsync(config, dir);
+      expect(weakReport.baselinePassed).toBe(true);
+      expect(weakReport.status).toBe("WEAK_SPEC_DETECTED");
+      expect(weakReport.passed).toBe(false);
+      expect(weakReport.survived).toBeGreaterThanOrEqual(1);
+    }
+  );
 });
