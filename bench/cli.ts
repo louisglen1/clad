@@ -19,7 +19,8 @@ Usage:
 
   bun run bench run --models <spec1,spec2> [--tasks <id1,id2>] [--mode mcp|baseline|both] [--trials N] [--max-turns N] [--out <dir>] [--json]
       Run models in isolated workspaces and emit a Markdown leaderboard + JSONL traces.
-      Model specs use "provider:model" (e.g. "anthropic:claude-sonnet-4-5,openai:gpt-4.1,gemini:gemini-2.5-pro")
+      Model specs use "provider:model" (e.g. "anthropic:claude-sonnet-4-5,openai:gpt-4.1,gemini:gemini-2.5-pro"),
+      "claude-cli:<model>" (e.g. "claude-cli:sonnet", "claude-cli:haiku") to run local Claude Code with strict clad MCP,
       or "mock:reference" for an offline self-test using verified reference solutions.
 
   bun run bench grade --task <id> --dir <crateDir> [--escalated] [--json]

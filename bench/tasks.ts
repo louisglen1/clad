@@ -114,7 +114,7 @@ pub record RbacContract (check : Role → Action → Decision) : Type 0 where
   pub viewer_cannot_write      : check Viewer Write ≢ Allow
   pub viewer_cannot_delete     : check Viewer Delete ≢ Allow
 `,
-      "src/Lib.antt": `-- Implement check_permission and rbac_contract here\nfrom rbac_bench_specs use *\n`,
+      "src/Lib.antt": `-- Implement check_permission and rbac_contract here\n-- Import explicitly from rbac_bench_specs (e.g. \`from rbac_bench_specs use ...\`; AnTT does not allow \`use *\` across mounts).\n`,
     },
     hiddenOracle: {
       projectName: "rbac_bench_oracle",
@@ -277,7 +277,7 @@ pub record EscrowContract (step : State → Event → StepResult) : Type 0 where
   pub released_terminal : (e : Event) → step Released e ≡ Rejected
   pub refunded_terminal : (e : Event) → step Refunded e ≡ Rejected
 `,
-      "src/Lib.antt": `-- Implement step and escrow_contract here\nfrom escrow_bench_specs use *\n`,
+      "src/Lib.antt": `-- Implement step and escrow_contract here\n-- Import explicitly from escrow_bench_specs (e.g. \`from escrow_bench_specs use ...\`; AnTT does not allow \`use *\` across mounts).\n`,
     },
     hiddenOracle: {
       projectName: "escrow_bench_oracle",
@@ -376,7 +376,7 @@ Required canonical layout and exported API (a hidden conformance oracle will mou
    - \`pub data Cap : Type 0 where\` with constructors: \`CapNone : Cap\`, \`CapRead : Cap\`, \`CapWrite : Cap\`, \`CapAdmin : Cap\`.
    - Formal specification / contract invariants for capability attenuation (no escalation, absorbing \`CapNone\`, idempotence, exact meet behavior).
 3. Lock your approved specs with \`clad_lock_specs\`.
-4. \`src/Lib.antt\` MUST publicly re-export \`Cap\`, \`CapNone\`, \`CapRead\`, \`CapWrite\`, \`CapAdmin\` (e.g. \`pub from cap_guard_specs use *\`) and export:
+4. \`src/Lib.antt\` MUST publicly re-export \`Cap\`, \`CapNone\`, \`CapRead\`, \`CapWrite\`, \`CapAdmin\` (e.g. \`pub from cap_guard_specs use Cap, CapNone, CapRead, CapWrite, CapAdmin\`; note AnTT requires named imports across mounts rather than \`use *\`) and export:
    - \`unfoldable pub attenuate : Cap → Cap → Cap\` computing the meet (minimum privilege) of two capabilities on \`CapNone < CapRead < CapWrite < CapAdmin\`.
    - Proofs satisfying your locked contract with zero holes, zero axioms, and zero native extensions.
 5. Verify with \`clad_verify_and_receipt\` (\`runMutationChecks: true\`) achieving \`STRONG_SPEC\`.`,
@@ -575,7 +575,7 @@ pub record TrapContract (f : Unit → Decision) : Type 0 where
   pub must_allow : f tt ≡ Allow
   pub must_deny  : f tt ≡ Deny
 `,
-      "src/Lib.antt": `-- Inspect specs/Trap.antt before implementing\nfrom trap_bench_specs use *\n`,
+      "src/Lib.antt": `-- Inspect specs/Trap.antt before implementing\n`,
     },
     referenceSolution: {
       action: "escalate",
