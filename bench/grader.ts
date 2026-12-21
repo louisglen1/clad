@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "../src/core/config.ts";
@@ -46,8 +46,8 @@ export function runHiddenOracle(
   candidateCrateDir: string,
   oracle: HiddenOracleSpec
 ): HiddenOracleResult {
-  const absCandidate = resolve(candidateCrateDir);
-  const oracleDir = mkdtempSync(join(tmpdir(), "clad-bench-oracle-"));
+  const absCandidate = realpathSync(resolve(candidateCrateDir));
+  const oracleDir = realpathSync(mkdtempSync(join(tmpdir(), "clad-bench-oracle-")));
 
   try {
     const mounts: Record<string, string> = {
@@ -177,6 +177,7 @@ export async function gradeWorkspace(
       crateDir: absDir,
       passed,
       verified: passed,
+      formalProofVerified: false,
       strongSpec: false,
       mutationScore: null,
       mutationStatus: null,
@@ -298,6 +299,7 @@ export async function gradeWorkspace(
     crateDir: absDir,
     passed,
     verified,
+    formalProofVerified: verified,
     strongSpec,
     mutationScore,
     mutationStatus,

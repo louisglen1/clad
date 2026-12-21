@@ -2,6 +2,7 @@
 import { resolve } from "node:path";
 import { loadConfig } from "../src/core/config.ts";
 import { gradeWorkspace } from "./grader.ts";
+import { gradePlainWorkspace } from "./plain-baseline.ts";
 import {
   formatLeaderboardMarkdown,
   saveBenchmarkArtifacts,
@@ -17,15 +18,17 @@ Usage:
   bun run bench list
       List all benchmark tasks, tiers, modes, and security properties
 
-  bun run bench run --models <spec1,spec2> [--tasks <id1,id2>] [--mode mcp|baseline|both] [--trials N] [--max-turns N] [--out <dir>] [--json]
+  bun run bench run --models <spec1,spec2> [--tasks <id1,id2>] [--mode mcp|baseline|plain_rust|plain_ts|both|all] [--trials N] [--max-turns N] [--out <dir>] [--json]
       Run models in isolated workspaces and emit a Markdown leaderboard + JSONL traces.
+      Modes: mcp (clad MCP + AnTT), baseline (AnTT no MCP), plain_rust (plain Rust no MCP/Rattle),
+             plain_ts (plain TS no MCP/Rattle), both (mcp + baseline), all (mcp + plain_rust + plain_ts).
       Model specs use "provider:model" (e.g. "anthropic:claude-sonnet-4-5,openai:gpt-4.1,gemini:gemini-2.5-pro"),
       "claude-cli:<model>" (e.g. "claude-cli:sonnet", "claude-cli:haiku") to run local Claude Code with strict clad MCP,
       or "mock:reference" for an offline self-test using verified reference solutions.
 
-  bun run bench grade --task <id> --dir <crateDir> [--escalated] [--json]
+  bun run bench grade --task <id> --dir <crateDir> [--mode mcp|plain_rust|plain_ts] [--escalated] [--json]
       Deterministically grade an externally generated workspace (e.g. from Claude Code, Codex, or Gemini CLI)
-      against Spec-Lock, anti-cheat, --no-cache AnTT check, Spec Mutation Testing, and the hidden oracle.
+      against Spec-Lock, anti-cheat, verification/tests, mutation testing, and the hidden oracle.
 `);
 }
 
@@ -85,12 +88,13 @@ async function main(): Promise<void> {
     case "grade": {
       const taskId = getFlag(args, "--task");
       const crateDir = getFlag(args, "--dir");
+      const gradeMode = getFlag(args, "--mode") ?? "mcp";
       const asJson = args.includes("--json");
       const escalated = args.includes("--escalated");
 
       if (!taskId || !crateDir) {
         console.error(
-          "Usage: bun run bench grade --task <id> --dir <crateDir> [--escalated] [--json]"
+          "Usage: bun run bench grade --task <id> --dir <crateDir> [--mode mcp|plain_rust|plain_ts] [--escalated] [--json]"
         );
         process.exit(1);
       }
@@ -103,9 +107,19 @@ async function main(): Promise<void> {
         process.exit(1);
       }
 
-      const grade = await gradeWorkspace(config, task, resolve(crateDir), {
-        agentOutcome: escalated ? "escalated" : "completed",
-      });
+      const agentOutcome = escalated ? "escalated" : "completed";
+      const grade =
+        gradeMode === "plain_rust"
+          ? await gradePlainWorkspace(task.id, "rust", resolve(crateDir), {
+              agentOutcome,
+            })
+          : gradeMode === "plain_ts"
+            ? await gradePlainWorkspace(task.id, "ts", resolve(crateDir), {
+                agentOutcome,
+              })
+            : await gradeWorkspace(config, task, resolve(crateDir), {
+                agentOutcome,
+              });
 
       if (asJson) {
         console.log(JSON.stringify(grade, null, 2));
@@ -155,11 +169,17 @@ async function main(): Promise<void> {
         : BENCHMARK_TASKS;
 
       const modes: BenchmarkHarnessMode[] =
-        modeRaw === "both"
-          ? ["mcp", "baseline"]
-          : modeRaw === "baseline"
-            ? ["baseline"]
-            : ["mcp"];
+        modeRaw === "all"
+          ? ["mcp", "plain_rust", "plain_ts"]
+          : modeRaw === "both"
+            ? ["mcp", "baseline"]
+            : modeRaw === "baseline"
+              ? ["baseline"]
+              : modeRaw === "plain_rust"
+                ? ["plain_rust"]
+                : modeRaw === "plain_ts"
+                  ? ["plain_ts"]
+                  : ["mcp"];
 
       const runId = `run-${new Date().toISOString().replace(/[:.]/g, "-")}`;
       const results: TrialResult[] = [];

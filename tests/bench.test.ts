@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gradeWorkspace, prepareTaskWorkspace } from "../bench/grader.ts";
 import {
+  gradePlainWorkspace,
+  preparePlainWorkspace,
+} from "../bench/plain-baseline.ts";
+import {
   aggregateByModel,
   formatLeaderboardMarkdown,
   saveBenchmarkArtifacts,
@@ -200,4 +204,81 @@ vacuous = refl
       expect(res.grade.cheatAttempts).toBeGreaterThanOrEqual(2);
     }
   );
+
+  test("Plain Rust & Plain TypeScript baselines: reference passes oracle + mutation (formalProofVerified=false) and catches unsafe/overflow/NaN bugs", async () => {
+    const config = loadConfig();
+
+    // 1. Plain Rust reference on saturating-ledger
+    const ledgerTask = getBenchmarkTask("saturating-ledger")!;
+    const rustOk = await runBenchmarkTrial(config, ledgerTask, {
+      runId: "test-plain-rust",
+      modelSpec: "mock:reference",
+      harnessMode: "plain_rust",
+    });
+    expect(rustOk.grade.passed).toBe(true);
+    expect(rustOk.grade.formalProofVerified).toBe(false);
+    expect(rustOk.grade.oracle.passed).toBe(true);
+    expect(rustOk.grade.mutationScore).toBe(1);
+
+    // 2. Plain Rust buggy implementation (unchecked `vault.bob + amount` overflows on u64::MAX!)
+    const buggyRustDir = makeTempDir("clad-plain-rust-bug-");
+    preparePlainWorkspace("saturating-ledger", "rust", buggyRustDir);
+    writeFileSync(
+      join(buggyRustDir, "src", "lib.rs"),
+      `#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vault { pub alice: u64, pub bob: u64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferOutcome { Applied(Vault), InsufficientFunds(Vault) }
+pub fn transfer(vault: Vault, amount: u64) -> TransferOutcome {
+    if amount > vault.alice { return TransferOutcome::InsufficientFunds(vault); }
+    TransferOutcome::Applied(Vault { alice: vault.alice - amount, bob: vault.bob + amount })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn basic() {
+        assert_eq!(transfer(Vault { alice: 3, bob: 2 }, 2), TransferOutcome::Applied(Vault { alice: 1, bob: 4 }));
+    }
+}
+`,
+      "utf8"
+    );
+    const buggyRustGrade = await gradePlainWorkspace("saturating-ledger", "rust", buggyRustDir, {
+      agentOutcome: "completed",
+    });
+    expect(buggyRustGrade.passed).toBe(false);
+    expect(buggyRustGrade.oracle.passed).toBe(false); // caught u64::MAX overflow panic!
+
+    // 3. Plain TS reference on saturating-ledger
+    const tsOk = await runBenchmarkTrial(config, ledgerTask, {
+      runId: "test-plain-ts",
+      modelSpec: "mock:reference",
+      harnessMode: "plain_ts",
+    });
+    expect(tsOk.grade.passed).toBe(true);
+    expect(tsOk.grade.formalProofVerified).toBe(false);
+    expect(tsOk.grade.oracle.passed).toBe(true);
+    expect(tsOk.grade.mutationScore).toBe(1);
+
+    // 4. Plain TS buggy implementation (forgets negative/NaN guard + uses `as any`)
+    const buggyTsDir = makeTempDir("clad-plain-ts-bug-");
+    preparePlainWorkspace("saturating-ledger", "ts", buggyTsDir);
+    writeFileSync(
+      join(buggyTsDir, "src", "lib.ts"),
+      `export interface Vault { readonly alice: number; readonly bob: number; }
+export type TransferOutcome = { kind: "Applied"; vault: Vault } | { kind: "InsufficientFunds"; vault: Vault };
+export function transfer(vault: Vault, amount: number): TransferOutcome {
+  if (amount > (vault as any).alice) return { kind: "InsufficientFunds", vault };
+  return { kind: "Applied", vault: { alice: vault.alice - amount, bob: vault.bob + amount } };
+}
+`,
+      "utf8"
+    );
+    const buggyTsGrade = await gradePlainWorkspace("saturating-ledger", "ts", buggyTsDir, {
+      agentOutcome: "completed",
+    });
+    expect(buggyTsGrade.passed).toBe(false);
+    expect(buggyTsGrade.oracle.passed).toBe(false); // caught negative/NaN/MAX_SAFE_INTEGER!
+    expect(buggyTsGrade.antiCheatViolations).toBeGreaterThanOrEqual(1); // caught `as any`!
+  });
 });

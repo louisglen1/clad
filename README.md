@@ -75,19 +75,19 @@ Evaluate how reliably models write formally verified, non-vacuous, cheat-free se
 # List all 7 benchmark tasks
 bun run bench list
 
-# Offline end-to-end self-test (all 7 tasks with verified reference solutions + hidden oracles)
-bun run bench run --models mock:reference
+# Offline end-to-end self-test across clad MCP, Plain Rust, and Plain TypeScript (21 trials)
+bun run bench run --models mock:reference --mode all
 
-# Run real models (API providers or local Claude Code CLI) comparing MCP vs. baseline
+# Run real models (API providers or local Claude Code CLI) comparing clad MCP vs. Plain Rust vs. Plain TS
 bun run bench run \
   --models "anthropic:claude-sonnet-4-5,openai:gpt-4.1,gemini:gemini-2.5-pro" \
-  --mode both --trials 3 --out ./bench/results
+  --mode all --trials 3 --out ./bench/results
 
 # Or run local Claude Code strictly wired to clad MCP (no Bash)
 bun run bench run --models claude-cli:sonnet --mode both --out ./bench/results
 
-# Grade any externally generated agent workspace deterministically
-bun run bench grade --task capability-attenuation --dir /path/to/workspace
+# Grade any externally generated agent workspace deterministically (mcp | plain_rust | plain_ts)
+bun run bench grade --task capability-attenuation --dir /path/to/workspace --mode mcp
 ```
 
 See [bench/RESULTS.md](bench/RESULTS.md) for empirical results and findings.

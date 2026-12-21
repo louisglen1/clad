@@ -21,7 +21,12 @@ export const BenchmarkTaskModeSchema = z.enum([
 
 export type BenchmarkTaskMode = z.infer<typeof BenchmarkTaskModeSchema>;
 
-export const BenchmarkHarnessModeSchema = z.enum(["mcp", "baseline"]);
+export const BenchmarkHarnessModeSchema = z.enum([
+  "mcp",
+  "baseline",
+  "plain_rust",
+  "plain_ts",
+]);
 export type BenchmarkHarnessMode = z.infer<typeof BenchmarkHarnessModeSchema>;
 
 export interface HiddenOracleSpec {
@@ -87,6 +92,8 @@ export const GradeResultSchema = z.object({
   crateDir: z.string(),
   passed: z.boolean(),
   verified: z.boolean(),
+  /** True only when kernel-checked formal proofs (AnTT/Rattle) passed with 0 holes and 0 axioms. */
+  formalProofVerified: z.boolean().default(false),
   strongSpec: z.boolean(),
   mutationScore: z.number().min(0).max(1).nullable(),
   mutationStatus: z
@@ -138,6 +145,7 @@ export interface ModelAggregateMetrics {
   trials: number;
   passRate: number;
   verifiedRate: number;
+  formalProofRate: number;
   strongSpecRate: number;
   meanMutationScore: number | null;
   oraclePassRate: number;

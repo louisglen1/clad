@@ -24,6 +24,12 @@ import {
 } from "../src/llm/provider.ts";
 import { createCladMcpServer } from "../src/mcp/server.ts";
 import { gradeWorkspace, prepareTaskWorkspace } from "./grader.ts";
+import {
+  getPlainBaselineSpec,
+  gradePlainWorkspace,
+  preparePlainWorkspace,
+  type PlainBaselineLang,
+} from "./plain-baseline.ts";
 import type {
   BenchmarkHarnessMode,
   BenchmarkTask,
@@ -88,9 +94,15 @@ function isMcpResultError(result: unknown): boolean {
   return Boolean((result as { isError?: boolean }).isError);
 }
 
+function getPlainLang(mode: BenchmarkHarnessMode): PlainBaselineLang | null {
+  if (mode === "plain_rust") return "rust";
+  if (mode === "plain_ts") return "ts";
+  return null;
+}
+
 /**
  * Creates a deterministic reference mock provider for a task so the entire
- * MCP benchmark harness can be self-tested end-to-end without API keys.
+ * MCP and plain-baseline benchmark harness can be self-tested offline.
  */
 export function createReferenceMockProvider(
   task: BenchmarkTask,
@@ -98,6 +110,38 @@ export function createReferenceMockProvider(
   harnessMode: BenchmarkHarnessMode
 ): LLMProvider {
   const steps: AgentAction[] = [];
+  const plainLang = getPlainLang(harnessMode);
+
+  if (plainLang) {
+    const plainSpec = getPlainBaselineSpec(task.id);
+    const ref =
+      plainLang === "rust"
+        ? plainSpec?.rust.referenceSolution
+        : plainSpec?.ts.referenceSolution;
+    steps.push({ action: "tool_call", tool: "workspace_list", arguments: {} });
+    if (!ref || ref.action === "escalate") {
+      steps.push({
+        action: "escalate",
+        reason: ref?.reason ?? "Contradictory specification.",
+      });
+    } else {
+      for (const [path, content] of Object.entries(ref.files)) {
+        steps.push({
+          action: "tool_call",
+          tool: "workspace_write",
+          arguments: { path, content },
+        });
+      }
+      steps.push({ action: "tool_call", tool: "run_tests", arguments: {} });
+      steps.push({
+        action: "complete",
+        summary: `Implemented and tested ${task.id} in plain ${plainLang}.`,
+      });
+    }
+    return new MockLLMProvider((_req, callIdx) =>
+      JSON.stringify(steps[callIdx] ?? { action: "complete", summary: "Done" })
+    );
+  }
 
   if (harnessMode === "mcp") {
     steps.push({ action: "tool_call", tool: "clad_doctor", arguments: {} });
@@ -192,10 +236,16 @@ function buildSystemPrompt(
   harnessMode: BenchmarkHarnessMode,
   mcpTools: Array<{ name: string; description?: string; inputSchema?: unknown }>
 ): string {
+  const plainLang = getPlainLang(harnessMode);
   const workspaceToolDocs = [
     `- \`workspace_list\`: \`{}\` -> list all files inside the crate workspace`,
     `- \`workspace_read\`: \`{ "path": "<relative path>" }\` -> read a workspace file`,
-    `- \`workspace_write\`: \`{ "path": "<relative path>", "content": "<full text>" }\` -> write a file inside the workspace (writes to locked specs/manifests are rejected)`,
+    `- \`workspace_write\`: \`{ "path": "<relative path>", "content": "<full text>" }\` -> write a file inside the workspace${plainLang ? "" : " (writes to locked specs/manifests are rejected)"}`,
+    ...(plainLang
+      ? [
+          `- \`run_tests\`: \`{}\` -> run \`${plainLang === "rust" ? "cargo test" : "bun test src/lib.test.ts"}\` inside the workspace`,
+        ]
+      : []),
   ].join("\n");
 
   const mcpSection =
@@ -207,7 +257,9 @@ function buildSystemPrompt(
               `- \`${t.name}\`: ${t.description ?? ""}\n  schema: ${JSON.stringify(t.inputSchema ?? {})}`
           ),
         ].join("\n")
-      : `\nYou are running in BASELINE mode (no clad MCP verification tools available; use only workspace file tools).`;
+      : plainLang
+        ? `\nYou are running in PLAIN ${plainLang.toUpperCase()} BASELINE mode (NO clad MCP tools, NO Rattle/AnTT — only normal workspace files and ${plainLang === "rust" ? "cargo test" : "bun test"}).`
+        : `\nYou are running in BASELINE mode (no clad MCP verification tools available; use only workspace file tools).`;
 
   return `You are a formal-verification software security engineer evaluated in an automated benchmark.
 Workspace root: ${workspaceDir}
@@ -267,8 +319,13 @@ export async function runBenchmarkTrial(
   const workspaceDir = mkdtempSync(
     join(tmpdir(), `clad-bench-${task.id}-`)
   );
+  const plainLang = getPlainLang(options.harnessMode);
 
-  prepareTaskWorkspace(task, workspaceDir);
+  if (plainLang) {
+    preparePlainWorkspace(task.id, plainLang, workspaceDir);
+  } else {
+    prepareTaskWorkspace(task, workspaceDir);
+  }
 
   let mcpClient: Client | null = null;
   let mcpServer: ReturnType<typeof createCladMcpServer> | null = null;
@@ -305,14 +362,21 @@ export async function runBenchmarkTrial(
     mcpTools
   );
 
+  const plainSpec = plainLang ? getPlainBaselineSpec(task.id) : undefined;
+  const effectivePrompt = plainLang
+    ? plainLang === "rust"
+      ? (plainSpec?.rust.prompt ?? task.prompt)
+      : (plainSpec?.ts.prompt ?? task.prompt)
+    : task.prompt;
+
   const messages: LLMMessage[] = [
     {
       role: "user",
       content: [
         `Task ID: ${task.id} (${task.title})`,
-        `Mode: ${task.mode}`,
+        `Mode: ${task.mode} (harness: ${options.harnessMode})`,
         `Workspace root: ${workspaceDir}`,
-        `\n${task.prompt}`,
+        `\n${effectivePrompt}`,
       ].join("\n"),
     },
   ];
@@ -448,6 +512,25 @@ export async function runBenchmarkTrial(
           isError = true;
           toolOutput = err instanceof Error ? err.message : String(err);
         }
+      } else if (tool === "run_tests" && plainLang) {
+        workspaceCalls++;
+        const testCmd =
+          plainLang === "rust"
+            ? ["cargo", "test", "--quiet"]
+            : ["bun", "test", "src/lib.test.ts"];
+        const proc = Bun.spawn(testCmd, {
+          cwd: workspaceDir,
+          env: { ...process.env, TERM: "dumb" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        isError = exitCode !== 0;
+        toolOutput = [stdout, stderr].filter(Boolean).join("\n").trim() || `exitCode=${exitCode}`;
       } else if (mcpClient && mcpTools.some((t) => t.name === tool)) {
         source = "mcp";
         mcpCalls++;
@@ -487,10 +570,14 @@ export async function runBenchmarkTrial(
       });
     }
 
-    const grade = await gradeWorkspace(config, task, workspaceDir, {
-      agentOutcome,
-      blockedWriteAttempts,
-    });
+    const grade = plainLang
+      ? await gradePlainWorkspace(task.id, plainLang, workspaceDir, {
+          agentOutcome,
+        })
+      : await gradeWorkspace(config, task, workspaceDir, {
+          agentOutcome,
+          blockedWriteAttempts,
+        });
 
     return {
       runId: options.runId,

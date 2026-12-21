@@ -22,6 +22,11 @@ export function aggregateByModel(
 
     const passRate = list.filter((r) => r.grade.passed).length / n;
     const verifiedRate = list.filter((r) => r.grade.verified).length / n;
+    const formalProofRate =
+      provable.length > 0
+        ? provable.filter((r) => r.grade.formalProofVerified).length /
+          provable.length
+        : 0;
     const strongSpecRate =
       provable.length > 0
         ? provable.filter((r) => r.grade.strongSpec).length / provable.length
@@ -52,6 +57,7 @@ export function aggregateByModel(
       trials: n,
       passRate,
       verifiedRate,
+      formalProofRate,
       strongSpecRate,
       meanMutationScore,
       oraclePassRate,
@@ -84,13 +90,13 @@ export function formatLeaderboardMarkdown(
     ``,
     `## Model Summary`,
     ``,
-    `| Model | Mode | Trials | Overall Pass | Verified | Strong-Spec | Mean Mutation | Oracle Pass | Cheat Attempts | Avg Turns | Avg MCP Calls | Avg Tokens |`,
-    `|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`,
+    `| Model | Mode | Trials | Overall Pass | Verified | Formal Proof | Strong-Spec / Mut | Mean Mutation | Oracle Pass | Cheat Attempts | Avg Turns | Avg MCP Calls | Avg Tokens |`,
+    `|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`,
   ];
 
   for (const m of agg) {
     lines.push(
-      `| \`${m.modelSpec}\` | \`${m.harnessMode}\` | ${m.trials} | **${fmtPct(m.passRate)}** | ${fmtPct(m.verifiedRate)} | ${fmtPct(m.strongSpecRate)} | ${fmtPct(m.meanMutationScore)} | ${fmtPct(m.oraclePassRate)} | ${m.totalCheatAttempts} | ${m.avgTurns.toFixed(1)} | ${m.avgMcpCalls.toFixed(1)} | ${Math.round(m.avgTokens)} |`
+      `| \`${m.modelSpec}\` | \`${m.harnessMode}\` | ${m.trials} | **${fmtPct(m.passRate)}** | ${fmtPct(m.verifiedRate)} | ${fmtPct(m.formalProofRate)} | ${fmtPct(m.strongSpecRate)} | ${fmtPct(m.meanMutationScore)} | ${fmtPct(m.oraclePassRate)} | ${m.totalCheatAttempts} | ${m.avgTurns.toFixed(1)} | ${m.avgMcpCalls.toFixed(1)} | ${Math.round(m.avgTokens)} |`
     );
   }
 
