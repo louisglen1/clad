@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
 import {
   runSpecMutationSuite,
   runSpecMutationSuiteAsync,
 } from "./mutation.ts";
-import { loadSpecLock, verifySpecLock } from "./spec-lock.ts";
+import {
+  LOCK_FILENAME,
+  loadSpecLockSafe,
+  verifySpecLock,
+} from "./spec-lock.ts";
 import {
   buildRattleProvedCommand,
   getGitCommitSha,
@@ -27,7 +31,13 @@ function collectByExt(crateDir: string, exts: string[]): string[] {
   const found: string[] = [];
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
-    for (const entry of readdirSync(dir)) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
       if (
         entry === ".git" ||
         entry === "node_modules" ||
@@ -63,11 +73,20 @@ export interface VerifyCrateOptions {
   securityReview?: SecurityReviewReport | null;
 }
 
+function sanitizeMdInline(input: string): string {
+  return input
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+    .replace(/`/g, "'")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 /**
  * Independent deterministic verifier:
- * 1. Verifies cryptographic Spec-Lock (if present or required)
+ * 1. Verifies crate directory exists and checks cryptographic Spec-Lock (if present or required)
  * 2. Runs static anti-cheat + TCB surface scan
- * 3. Runs `antt check --no-cache` on all `.antt` specs/proofs
+ * 3. Runs `antt check --no-cache` on all `.antt` specs/proofs (and full Rattle build when available)
  * 4. Optionally runs Spec Mutation Testing to measure Contract Coverage
  * 5. Emits an auditable VerificationReceipt with honest TCB disclosure
  */
@@ -78,19 +97,81 @@ export function verifyCrateAndBuildReceipt(
 ): VerificationReceipt {
   const absRoot = resolve(crateDir);
   const toolchain = inspectToolchain(config);
+  const crateExists =
+    existsSync(absRoot) &&
+    (() => {
+      try {
+        return statSync(absRoot).isDirectory();
+      } catch {
+        return false;
+      }
+    })();
+
+  if (!crateExists) {
+    return {
+      version: 1,
+      receiptId: randomUUID(),
+      timestamp: new Date().toISOString(),
+      crateDir: absRoot,
+      gitCommitSha: null,
+      toolchain: {
+        platform: toolchain.platform,
+        forkSource: toolchain.forkSource,
+        anttPath: toolchain.anttPath,
+        anttVersion: toolchain.anttVersion,
+        anttBinarySha256: toolchain.anttBinarySha256,
+        rattlePath: toolchain.rattleRunPath ?? toolchain.rattlePath,
+        rattleBinarySha256: toolchain.rattleBinarySha256,
+        noCacheEnforced: true,
+      },
+      specLock: {
+        present: false,
+        verified: false,
+        manifestHash: null,
+        violations: [],
+      },
+      antiCheat: {
+        passed: false,
+        violations: [],
+      },
+      verification: {
+        mode: toolchain.mode,
+        checkedFiles: [],
+        admittedDeclarations: 0,
+        rejectedDeclarations: 0,
+        holesCount: 0,
+        exitCode: 2,
+        diagnostics: [`Crate directory does not exist or is not a directory: ${absRoot}`],
+      },
+      mutationCoverage: null,
+      tcbSurface: [],
+      securityReview: options.securityReview ?? null,
+      overallVerdict: "FAILED",
+    };
+  }
+
   const gitCommitSha = getGitCommitSha(absRoot);
 
-  // 1. Spec-lock verification
-  const manifest = loadSpecLock(absRoot);
-  let specLockPresent = false;
+  // 1. Spec-lock verification (fail closed on corrupt/tampered .clad-lock.json)
+  const loadedLock = loadSpecLockSafe(absRoot);
+  const manifest = loadedLock.manifest;
+  let specLockPresent = loadedLock.present;
   let specLockVerified = false;
   let specLockViolations: VerificationReceipt["specLock"]["violations"] = [];
 
   if (manifest) {
-    specLockPresent = true;
     const res = verifySpecLock(absRoot, manifest);
     specLockVerified = res.verified;
     specLockViolations = res.violations;
+  } else if (loadedLock.present) {
+    specLockVerified = false;
+    specLockViolations = [
+      {
+        code: "MANIFEST_TAMPERED",
+        path: LOCK_FILENAME,
+        detail: loadedLock.error ?? "Corrupt or invalid .clad-lock.json",
+      },
+    ];
   } else if (!options.requireSpecLock) {
     specLockVerified = true;
   }
@@ -114,7 +195,7 @@ export function verifyCrateAndBuildReceipt(
   let totalHoles = 0;
   let worstExitCode = 0;
   const allDiagnostics: string[] = [];
-  const checkedFiles: string[] = anttFiles.map((f) => relative(absRoot, f));
+  const checkedFiles: string[] = [];
 
   if (toolchain.mode !== "unavailable") {
     for (const file of anttFiles) {
@@ -122,6 +203,7 @@ export function verifyCrateAndBuildReceipt(
         noCache: true,
         cwd: absRoot,
       });
+      checkedFiles.push(relative(absRoot, file));
       totalAdmitted += check.admittedDeclarations;
       totalRejected += check.rejectedDeclarations;
       totalHoles += check.holesCount;
@@ -129,6 +211,7 @@ export function verifyCrateAndBuildReceipt(
         worstExitCode = check.exitCode;
       }
       if (!check.passed) {
+        if (worstExitCode === 0) worstExitCode = 1;
         allDiagnostics.push(
           `${relative(absRoot, file)}: ${check.diagnostics.join(" | ")}`
         );
@@ -136,8 +219,14 @@ export function verifyCrateAndBuildReceipt(
     }
 
     if (rtFiles.length > 0) {
-      const rattlePlan = buildRattleProvedCommand(config, absRoot);
-      if (rattlePlan.backend !== "unavailable") {
+      let rattleBackend: string = "unavailable";
+      try {
+        rattleBackend = buildRattleProvedCommand(config, absRoot).backend;
+      } catch (err) {
+        if (worstExitCode === 0) worstExitCode = 2;
+        allDiagnostics.push(err instanceof Error ? err.message : String(err));
+      }
+      if (rattleBackend !== "unavailable") {
         const build = runRattleProvedBuild(config, absRoot);
         checkedFiles.push(...rtFiles.map((f) => relative(absRoot, f)));
         if (!build.passed) {
@@ -152,6 +241,20 @@ export function verifyCrateAndBuildReceipt(
           detail: `${rtFiles.length} .rt/.rs source file(s) present, verified in antt_only mode. Configure CLAD_RATTLE_RUN_BIN, CLAD_RATTLE_BIN (+ bazel), or CLAD_DOCKER_IMAGE for full proved compilation.`,
         });
       }
+    }
+
+    if (checkedFiles.length === 0) {
+      if (worstExitCode === 0) worstExitCode = 1;
+      allDiagnostics.push(
+        rtFiles.length > 0
+          ? `Crate contains ${rtFiles.length} .rt/.rs file(s) and 0 .antt files, and no full Rattle backend is configured (nothing was verified).`
+          : "No verifiable .antt or .rt/.rs targets found in crate."
+      );
+    } else if (anttFiles.length > 0 && rtFiles.length === 0 && totalAdmitted === 0 && worstExitCode === 0) {
+      worstExitCode = 1;
+      allDiagnostics.push(
+        "0 AnTT declarations were admitted (empty or unverified .antt files)."
+      );
     }
   } else {
     worstExitCode = 127;
@@ -176,12 +279,22 @@ export function verifyCrateAndBuildReceipt(
         detail:
           "Spec Mutation Testing generated 0 candidate implementation mutants (NO_MUTANTS / INCONCLUSIVE); contract strength was not measured.",
       });
+    } else if (mutationCoverage.truncated) {
+      tcbItems.push({
+        category: "mutation_inconclusive",
+        detail: `Spec Mutation Testing capped at ${mutationCoverage.totalMutants} of ${mutationCoverage.totalCandidatesBeforeCap} candidate mutants; increase --max for full coverage.`,
+      });
     }
   }
 
   const securityReview = options.securityReview ?? null;
 
-  // 5. Compute overall verdict
+  // 5. Compute overall verdict (fail closed on BASELINE_FAILED or mutation runner errors)
+  const mutationFailed =
+    mutationCoverage !== null &&
+    (mutationCoverage.status === "BASELINE_FAILED" ||
+      (mutationCoverage.errors > 0 && mutationCoverage.survived === 0));
+
   let overallVerdict: VerificationReceipt["overallVerdict"];
   if (toolchain.mode === "unavailable") {
     overallVerdict = "BLOCKED";
@@ -192,6 +305,7 @@ export function verifyCrateAndBuildReceipt(
     worstExitCode !== 0 ||
     totalRejected > 0 ||
     totalHoles > 0 ||
+    mutationFailed ||
     (securityReview !== null && !securityReview.passed)
   ) {
     overallVerdict = "FAILED";
@@ -219,7 +333,7 @@ export function verifyCrateAndBuildReceipt(
       anttPath: toolchain.anttPath,
       anttVersion: toolchain.anttVersion,
       anttBinarySha256: toolchain.anttBinarySha256,
-      rattlePath: toolchain.rattlePath,
+      rattlePath: toolchain.rattleRunPath ?? toolchain.rattlePath,
       rattleBinarySha256: toolchain.rattleBinarySha256,
       noCacheEnforced: true,
     },
@@ -268,7 +382,9 @@ export async function verifyCrateAndBuildReceiptAsync(
     base.verification.mode === "unavailable" ||
     base.verification.exitCode !== 0 ||
     base.verification.rejectedDeclarations > 0 ||
-    base.verification.holesCount > 0
+    base.verification.holesCount > 0 ||
+    base.overallVerdict === "FAILED" ||
+    base.overallVerdict === "BLOCKED"
   ) {
     return base;
   }
@@ -285,14 +401,22 @@ export async function verifyCrateAndBuildReceiptAsync(
       detail:
         "Spec Mutation Testing generated 0 candidate implementation mutants (NO_MUTANTS / INCONCLUSIVE); contract strength was not measured.",
     });
+  } else if (mutationCoverage.truncated) {
+    tcbSurface.push({
+      category: "mutation_inconclusive",
+      detail: `Spec Mutation Testing capped at ${mutationCoverage.totalMutants} of ${mutationCoverage.totalCandidatesBeforeCap} candidate mutants; increase --max for full coverage.`,
+    });
   }
 
-  let overallVerdict = base.overallVerdict;
+  let overallVerdict: VerificationReceipt["overallVerdict"] = base.overallVerdict;
   if (
-    (mutationCoverage.survived > 0 ||
-      mutationCoverage.status === "WEAK_SPEC_DETECTED") &&
-    overallVerdict !== "FAILED" &&
-    overallVerdict !== "BLOCKED"
+    mutationCoverage.status === "BASELINE_FAILED" ||
+    (mutationCoverage.errors > 0 && mutationCoverage.survived === 0)
+  ) {
+    overallVerdict = "FAILED";
+  } else if (
+    mutationCoverage.survived > 0 ||
+    mutationCoverage.status === "WEAK_SPEC_DETECTED"
   ) {
     overallVerdict = "WEAK_SPEC";
   } else if (overallVerdict === "VERIFIED" && tcbSurface.length > 0) {
@@ -308,15 +432,16 @@ export async function verifyCrateAndBuildReceiptAsync(
 }
 
 export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
+  const s = sanitizeMdInline;
   const lines: string[] = [
     `# clad — Verification & TCB Audit Receipt`,
     ``,
-    `- **Verdict:** \`${receipt.overallVerdict}\``,
-    `- **Receipt ID:** \`${receipt.receiptId}\``,
-    `- **Timestamp:** ${receipt.timestamp}`,
-    `- **Crate:** \`${receipt.crateDir}\``,
-    `- **Git Commit:** \`${receipt.gitCommitSha ?? "uncommitted"}\``,
-    `- **Backend Source:** \`${receipt.toolchain.forkSource}\` (\`${receipt.verification.mode}\`, \`--no-cache\` enforced: ${receipt.toolchain.noCacheEnforced})`,
+    `- **Verdict:** \`${s(receipt.overallVerdict)}\``,
+    `- **Receipt ID:** \`${s(receipt.receiptId)}\``,
+    `- **Timestamp:** ${s(receipt.timestamp)}`,
+    `- **Crate:** \`${s(receipt.crateDir)}\``,
+    `- **Git Commit:** \`${s(receipt.gitCommitSha ?? "uncommitted")}\``,
+    `- **Backend Source:** \`${s(receipt.toolchain.forkSource)}\` (\`${s(receipt.verification.mode)}\`, \`--no-cache\` enforced: ${receipt.toolchain.noCacheEnforced})`,
     ``,
     `## 1. Proof Verification`,
     `- **Checked files:** ${receipt.verification.checkedFiles.length}`,
@@ -328,7 +453,7 @@ export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
   if (receipt.verification.diagnostics.length > 0) {
     lines.push(``, `### Diagnostics`);
     for (const d of receipt.verification.diagnostics) {
-      lines.push(`- ${d}`);
+      lines.push(`- ${s(d)}`);
     }
   }
 
@@ -337,16 +462,18 @@ export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
     `## 2. Spec-Lock & Anti-Cheat Integrity`,
     `- **Spec-Lock present:** ${receipt.specLock.present}`,
     `- **Spec-Lock verified:** ${receipt.specLock.verified}`,
-    `- **Manifest SHA-256:** \`${receipt.specLock.manifestHash ?? "none"}\``,
+    `- **Manifest SHA-256:** \`${s(receipt.specLock.manifestHash ?? "none")}\``,
     `- **Anti-cheat passed:** ${receipt.antiCheat.passed}`
   );
 
   for (const v of receipt.specLock.violations) {
-    lines.push(`- **Spec-Lock Violation [${v.code}]** \`${v.path}\`: ${v.detail}`);
+    lines.push(
+      `- **Spec-Lock Violation [${s(v.code)}]** \`${s(v.path)}\`: ${s(v.detail)}`
+    );
   }
   for (const v of receipt.antiCheat.violations) {
     lines.push(
-      `- **Anti-Cheat Violation [${v.rule}]** \`${v.file}:${v.line}\`: \`${v.snippet}\``
+      `- **Anti-Cheat Violation [${s(v.rule)}]** \`${s(v.file)}:${v.line}\`: \`${s(v.snippet)}\``
     );
   }
 
@@ -359,8 +486,8 @@ export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
     lines.push(
       ``,
       `## 3. Spec Mutation Coverage (Contract Strength)`,
-      `- **Status:** \`${mc.status}\``,
-      `- **Mutation Score:** **${pct}** (${mc.killed} killed / ${mc.totalMutants} total, ${mc.survived} survived)`,
+      `- **Status:** \`${s(mc.status)}\``,
+      `- **Mutation Score:** **${pct}** (${mc.killed} killed / ${mc.totalMutants} total, ${mc.survived} survived, ${mc.errors} errors)`,
       `- **Passed:** ${mc.passed}`
     );
     if (mc.status === "NO_MUTANTS") {
@@ -370,7 +497,7 @@ export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
     }
     for (const m of mc.results.filter((r) => r.status === "survived")) {
       lines.push(
-        `- **WEAK CONTRACT [${m.id} / ${m.operator}]** \`${m.file}:${m.line}\`: \`${m.originalLine}\` → \`${m.mutatedLine}\` still passed verification!`
+        `- **WEAK CONTRACT [${s(m.id)} / ${s(m.operator)}]** \`${s(m.file)}:${m.line}\`: \`${s(m.originalLine)}\` → \`${s(m.mutatedLine)}\` still passed verification!`
       );
     }
   }
@@ -378,22 +505,22 @@ export function formatReceiptMarkdown(receipt: VerificationReceipt): string {
   lines.push(``, `## 4. Trusted Computing Base (TCB) Surface`);
   for (const item of receipt.tcbSurface) {
     const loc = item.file
-      ? ` (\`${item.file}${item.line ? `:${item.line}` : ""}\`)`
+      ? ` (\`${s(item.file)}${item.line ? `:${item.line}` : ""}\`)`
       : "";
-    lines.push(`- **[${item.category}]**${loc}: ${item.detail}`);
+    lines.push(`- **[${s(item.category)}]**${loc}: ${s(item.detail)}`);
   }
 
   if (receipt.securityReview) {
     lines.push(
       ``,
       `## 5. System-Level Security Review`,
-      `- **Reviewer:** \`${receipt.securityReview.reviewerModel}\``,
+      `- **Reviewer:** \`${s(receipt.securityReview.reviewerModel)}\``,
       `- **Passed:** ${receipt.securityReview.passed}`,
-      `- **Summary:** ${receipt.securityReview.summary}`
+      `- **Summary:** ${s(receipt.securityReview.summary)}`
     );
     for (const f of receipt.securityReview.findings) {
       lines.push(
-        `- **[${f.severity.toUpperCase()} / ${f.category}]** \`${f.location}\`: ${f.summary} — *Fix:* ${f.recommendation}`
+        `- **[${s(f.severity.toUpperCase())} / ${s(f.category)}]** \`${s(f.location)}\`: ${s(f.summary)} — *Fix:* ${s(f.recommendation)}`
       );
     }
   }

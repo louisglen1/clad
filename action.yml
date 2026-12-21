@@ -37,6 +37,10 @@ inputs:
     description: "Post the Markdown Verification & TCB Audit Receipt as a PR comment (requires pull-requests: write)"
     required: false
     default: "false"
+  github-token:
+    description: "GitHub token used when post-pr-comment is enabled (defaults to github.token)"
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   verdict:
@@ -66,30 +70,60 @@ runs:
       id: verify
       shell: bash
       env:
-        CLAD_DOCKER_IMAGE: ${{ inputs.rattle-docker-image }}
-        CLAD_ANTT_BIN: ${{ inputs.antt-bin }}
+        INPUT_RATTLE_DOCKER_IMAGE: ${{ inputs.rattle-docker-image }}
+        INPUT_ANTT_BIN: ${{ inputs.antt-bin }}
         INPUT_CRATE_DIR: ${{ inputs.crate-dir }}
         INPUT_MUTATE: ${{ inputs.mutate }}
         INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
         INPUT_CONCURRENCY: ${{ inputs.concurrency }}
         INPUT_REQUIRE_SPEC_LOCK: ${{ inputs.require-spec-lock }}
         INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        GH_TOKEN: ${{ inputs.github-token }}
         CLAD_ACTION_PATH: ${{ github.action_path }}
         CLAD_WORKSPACE: ${{ github.workspace }}
       run: |
         set +e
+        # Only override job/workflow env vars when explicitly provided as action inputs
+        if [ -n "${INPUT_RATTLE_DOCKER_IMAGE}" ]; then
+          export CLAD_DOCKER_IMAGE="${INPUT_RATTLE_DOCKER_IMAGE}"
+        fi
+        if [ -n "${INPUT_ANTT_BIN}" ]; then
+          export CLAD_ANTT_BIN="${INPUT_ANTT_BIN}"
+        fi
+
+        # Validate crate-dir stays inside GITHUB_WORKSPACE even across symlinks
         CRATE_DIR_ABS=$(bun -e '
+          const fs = require("node:fs");
           const path = require("node:path");
-          const ws = path.resolve(process.env.CLAD_WORKSPACE || ".");
-          const target = path.resolve(ws, process.env.INPUT_CRATE_DIR || ".");
-          if (target !== ws && !target.startsWith(ws + path.sep)) {
+          const ws = fs.realpathSync(path.resolve(process.env.CLAD_WORKSPACE || "."));
+          const rawTarget = path.resolve(ws, process.env.INPUT_CRATE_DIR || ".");
+          if (rawTarget !== ws && !rawTarget.startsWith(ws + path.sep)) {
             console.error("crate-dir escapes GITHUB_WORKSPACE");
             process.exit(2);
           }
-          console.log(target);
+          if (!fs.existsSync(rawTarget)) {
+            console.error("crate-dir does not exist");
+            process.exit(2);
+          }
+          const realTarget = fs.realpathSync(rawTarget);
+          if (realTarget !== ws && !realTarget.startsWith(ws + path.sep)) {
+            console.error("crate-dir resolves via symlink outside GITHUB_WORKSPACE");
+            process.exit(2);
+          }
+          console.log(realTarget);
         ')
         if [ $? -ne 0 ] || [ -z "${CRATE_DIR_ABS}" ]; then
           echo "Invalid crate-dir input" >&2
+          exit 2
+        fi
+
+        # Strictly validate integer inputs to prevent CLI flag smuggling (e.g. --no-require-lock)
+        if ! [[ "${INPUT_MAX_MUTANTS}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "Invalid max-mutants input: must be a positive integer" >&2
+          exit 2
+        fi
+        if ! [[ "${INPUT_CONCURRENCY}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "Invalid concurrency input: must be a positive integer" >&2
           exit 2
         fi
 

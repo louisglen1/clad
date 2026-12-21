@@ -42,6 +42,7 @@ export class OpenAIProvider implements LLMProvider {
         "content-type": "application/json",
         authorization: `Bearer ${this.apiKey}`,
       },
+      signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({
         model: this.model,
         max_tokens: request.maxTokens ?? 4096,
@@ -53,7 +54,15 @@ export class OpenAIProvider implements LLMProvider {
       }),
     });
 
-    const body = (await response.json()) as OpenAIChatResponse;
+    const rawText = await response.text();
+    let body: OpenAIChatResponse;
+    try {
+      body = JSON.parse(rawText) as OpenAIChatResponse;
+    } catch {
+      throw new Error(
+        `OpenAI API non-JSON response (${response.status}): ${rawText.slice(0, 300)}`
+      );
+    }
     if (!response.ok) {
       throw new Error(
         `OpenAI API error (${response.status}): ${body.error?.message ?? JSON.stringify(body)}`

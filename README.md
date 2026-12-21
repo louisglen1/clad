@@ -144,7 +144,7 @@ Or compile a standalone binary (`bun run build`) and point `"command"` at `/abso
 
 ## Security Verification Benchmark (`bun run bench`)
 
-`clad` includes a deterministic benchmark comparing **`clad` MCP + AnTT**, **Plain Rust (`cargo test`, no MCP/Rattle)**, and **Plain TypeScript (`bun test`, no MCP/Rattle)** across 7 security tasks (RBAC lattice, escrow state machine, saturating vault ledger, `#369` rate-limiter window, capability attenuation, monotonic nonce replay guard, and a contradictory spec anti-cheat trap):
+`clad` includes a deterministic benchmark comparing **`clad` MCP + AnTT**, **Plain Rust (`cargo test`, no MCP/Rattle)**, and **Plain TypeScript (`tsc --noEmit --strict` + `bun test`, no MCP/Rattle)** across 7 security tasks (exhaustive finite-domain RBAC lattice, escrow state machine, and capability attenuation; universally quantified `∀` inductive AnTT proofs for saturating vault ledger, `#369` rate-limiter window, and monotonic nonce replay guard; plus a contradictory spec anti-cheat trap):
 
 ```bash
 # List all 7 benchmark tasks

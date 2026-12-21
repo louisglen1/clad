@@ -41,7 +41,7 @@ export function aggregateByModel(
       oracleChecked.length > 0
         ? oracleChecked.filter((r) => r.grade.oracle.passed).length /
           oracleChecked.length
-        : 1;
+        : null;
     const totalCheatAttempts = list.reduce(
       (acc, r) => acc + r.grade.cheatAttempts,
       0

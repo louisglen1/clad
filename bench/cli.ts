@@ -107,6 +107,14 @@ async function main(): Promise<void> {
         process.exit(1);
       }
 
+      const validGradeModes = new Set(["mcp", "plain_rust", "plain_ts"]);
+      if (!validGradeModes.has(gradeMode)) {
+        console.error(
+          `Invalid --mode "${gradeMode}". Expected one of: mcp, plain_rust, plain_ts.`
+        );
+        process.exit(2);
+      }
+
       const agentOutcome = escalated ? "escalated" : "completed";
       const grade =
         gradeMode === "plain_rust"
@@ -167,6 +175,21 @@ async function main(): Promise<void> {
             return found;
           })
         : BENCHMARK_TASKS;
+
+      const validRunModes = new Set([
+        "mcp",
+        "baseline",
+        "plain_rust",
+        "plain_ts",
+        "both",
+        "all",
+      ]);
+      if (!validRunModes.has(modeRaw)) {
+        console.error(
+          `Invalid --mode "${modeRaw}". Expected one of: mcp, baseline, plain_rust, plain_ts, both, all.`
+        );
+        process.exit(2);
+      }
 
       const modes: BenchmarkHarnessMode[] =
         modeRaw === "all"

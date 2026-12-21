@@ -1,3 +1,5 @@
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -22,7 +24,8 @@ import {
 import { getForkSkill } from "../core/skills.ts";
 import {
   createSpecLock,
-  loadSpecLock,
+  loadSpecLockSafe,
+  LOCK_FILENAME,
   verifySpecLock,
 } from "../core/spec-lock.ts";
 import {
@@ -92,6 +95,7 @@ const InitCrateArgs = z.object({
   crateDir: z.string().min(1),
   crateName: z.string().min(1).optional(),
   includeBazel: z.boolean().default(false),
+  overwrite: z.boolean().default(false),
 });
 
 const LockSpecsArgs = z.object({
@@ -107,6 +111,7 @@ const CheckSpecLockArgs = z.object({
 const CheckAnttArgs = z.object({
   targetPath: z.string().min(1),
   allowHoles: z.boolean().default(false),
+  cwd: z.string().optional(),
 });
 
 const AnttInfoArgs = z.object({
@@ -141,16 +146,57 @@ const PlanModuleArgs = z.object({
   existingContext: z.string().optional(),
 });
 
+export interface CladMcpServerOptions {
+  /** Optional workspace confinement root (also configurable via `CLAD_WORKSPACE_ROOT`). */
+  workspaceRoot?: string;
+  /** Whether to expose `clad_lock_specs` (default: true; set false for pre-locked benchmark sessions). */
+  allowSpecLockWrite?: boolean;
+}
+
+function assertInsideWorkspaceRoot(
+  targetPath: string,
+  workspaceRoot: string | null
+): void {
+  if (!workspaceRoot) return;
+  const realRoot = existsSync(resolve(workspaceRoot))
+    ? realpathSync(resolve(workspaceRoot))
+    : resolve(workspaceRoot);
+  const absTarget = resolve(targetPath);
+  let probe = absTarget;
+  while (!existsSync(probe) && probe !== dirname(probe)) {
+    probe = dirname(probe);
+  }
+  const realProbe = existsSync(probe) ? realpathSync(probe) : probe;
+  const normalizedTarget =
+    probe === absTarget
+      ? realProbe
+      : resolve(realProbe, absTarget.slice(probe.length).replace(/^[/\\]+/, ""));
+  if (
+    normalizedTarget !== realRoot &&
+    !normalizedTarget.startsWith(realRoot + sep)
+  ) {
+    throw new Error(
+      `Path "${targetPath}" is outside allowed CLAD_WORKSPACE_ROOT "${realRoot}"`
+    );
+  }
+}
+
 export function createCladMcpServer(
-  config: HarnessConfig = loadConfig()
+  config: HarnessConfig = loadConfig(),
+  options: CladMcpServerOptions = {}
 ): Server {
+  const workspaceRoot =
+    options.workspaceRoot ??
+    (process.env.CLAD_WORKSPACE_ROOT?.trim() || null);
+  const allowSpecLockWrite = options.allowSpecLockWrite !== false;
+
   const server = new Server(
     { name: "clad", version: "0.1.0" },
     { capabilities: { tools: {} } }
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const allTools = [
       {
         name: "clad_doctor",
         description:
@@ -170,7 +216,8 @@ export function createCladMcpServer(
               description: "Which fork skill to return",
             },
             maxChars: {
-              type: "number",
+              type: "integer",
+              minimum: 1,
               description: "Optional maximum character length before truncation",
             },
           },
@@ -190,12 +237,18 @@ export function createCladMcpServer(
             },
             crateName: {
               type: "string",
+              minLength: 1,
               description: "Optional crate identifier (defaults to directory basename)",
             },
             includeBazel: {
               type: "boolean",
               default: false,
               description: "Whether to also generate a minimal BUILD.bazel file",
+            },
+            overwrite: {
+              type: "boolean",
+              default: false,
+              description: "Allow overwriting existing scaffold files (default: false)",
             },
           },
           required: ["crateDir"],
@@ -244,6 +297,10 @@ export function createCladMcpServer(
               description:
                 "Opt-in iterative proof-development mode (--allow-holes --goals). Never used by clad_verify_and_receipt.",
             },
+            cwd: {
+              type: "string",
+              description: "Optional working directory for project resolution",
+            },
           },
           required: ["targetPath"],
         },
@@ -275,8 +332,8 @@ export function createCladMcpServer(
           type: "object",
           properties: {
             crateDir: { type: "string", description: "Absolute path to the crate" },
-            maxMutants: { type: "number", default: 25 },
-            concurrency: { type: "number", default: 4 },
+            maxMutants: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+            concurrency: { type: "integer", minimum: 1, maximum: 16, default: 4 },
             format: {
               type: "string",
               enum: ["json", "markdown"],
@@ -296,8 +353,8 @@ export function createCladMcpServer(
             crateDir: { type: "string", description: "Absolute path to the crate" },
             requireSpecLock: { type: "boolean", default: true },
             runMutationChecks: { type: "boolean", default: false },
-            maxMutants: { type: "number", default: 25 },
-            concurrency: { type: "number", default: 4 },
+            maxMutants: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+            concurrency: { type: "integer", minimum: 1, maximum: 16, default: 4 },
             format: {
               type: "string",
               enum: ["json", "markdown"],
@@ -337,8 +394,13 @@ export function createCladMcpServer(
           required: ["objective"],
         },
       },
-    ],
-  }));
+    ];
+    return {
+      tools: allowSpecLockWrite
+        ? allTools
+        : allTools.filter((t) => t.name !== "clad_lock_specs"),
+    };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: rawArgs } = request.params;
@@ -351,7 +413,7 @@ export function createCladMcpServer(
         const guidance: string[] = [];
         if (status.mode === "unavailable") {
           guidance.push(
-            `No antt or rattle binary was discovered. Build antt from https://github.com/anthropics/rattle (cargo build --release -p antt --bin antt) and set CLAD_ANTT_BIN or CLAD_RATTLE_REPO.`
+            `No antt or rattle binary was discovered. Build antt from https://github.com/anthropics/rattle (cargo build --release --manifest-path <rattle>/antt/Cargo.toml --bin antt) and set CLAD_ANTT_BIN or CLAD_RATTLE_REPO.`
           );
         }
         if (status.skillsAvailable.length > 0) {
@@ -396,19 +458,38 @@ export function createCladMcpServer(
       }
 
       case "clad_init_crate": {
-        const { crateDir, crateName, includeBazel } = InitCrateArgs.parse(args);
-        const result = initAnTTCrate(crateDir, crateName, { includeBazel });
+        const { crateDir, crateName, includeBazel, overwrite } =
+          InitCrateArgs.parse(args);
+        assertInsideWorkspaceRoot(crateDir, workspaceRoot);
+        const result = initAnTTCrate(crateDir, crateName, {
+          includeBazel,
+          overwrite,
+        });
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };
       }
 
       case "clad_lock_specs": {
+        if (!allowSpecLockWrite) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "clad_lock_specs is disabled in this session (specs are pre-locked).",
+              },
+            ],
+          };
+        }
         const { crateDir, approvedBy, makeSpecsReadOnly } =
           LockSpecsArgs.parse(args);
+        assertInsideWorkspaceRoot(crateDir, workspaceRoot);
+        // Never allow MCP callers to silently overwrite an existing .clad-lock.json
         const manifest = createSpecLock(crateDir, {
           approvedBy,
           makeSpecsReadOnly,
+          overwrite: false,
         });
         return {
           content: [{ type: "text", text: JSON.stringify(manifest, null, 2) }],
@@ -417,8 +498,9 @@ export function createCladMcpServer(
 
       case "clad_check_spec_lock": {
         const { crateDir } = CheckSpecLockArgs.parse(args);
-        const manifest = loadSpecLock(crateDir);
-        if (!manifest) {
+        assertInsideWorkspaceRoot(crateDir, workspaceRoot);
+        const loaded = loadSpecLockSafe(crateDir);
+        if (!loaded.present) {
           return {
             isError: true,
             content: [
@@ -429,7 +511,31 @@ export function createCladMcpServer(
             ],
           };
         }
-        const result = verifySpecLock(crateDir, manifest);
+        if (!loaded.manifest) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    verified: false,
+                    violations: [
+                      {
+                        code: "MANIFEST_TAMPERED",
+                        path: LOCK_FILENAME,
+                        detail: loaded.error ?? "Corrupt .clad-lock.json",
+                      },
+                    ],
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+        const result = verifySpecLock(crateDir, loaded.manifest);
         return {
           isError: !result.verified,
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -437,10 +543,13 @@ export function createCladMcpServer(
       }
 
       case "clad_check_antt": {
-        const { targetPath, allowHoles } = CheckAnttArgs.parse(args);
+        const { targetPath, allowHoles, cwd } = CheckAnttArgs.parse(args);
+        assertInsideWorkspaceRoot(targetPath, workspaceRoot);
+        if (cwd) assertInsideWorkspaceRoot(cwd, workspaceRoot);
         const result = runAnttCheck(config, targetPath, {
           noCache: true,
           allowHoles,
+          cwd,
         });
         return {
           isError: !result.passed,
@@ -450,6 +559,9 @@ export function createCladMcpServer(
 
       case "clad_antt_info": {
         const { targetSpec, cwd } = AnttInfoArgs.parse(args);
+        const specPath = targetSpec.split(":")[0] ?? targetSpec;
+        assertInsideWorkspaceRoot(specPath, workspaceRoot);
+        if (cwd) assertInsideWorkspaceRoot(cwd, workspaceRoot);
         const result = runAnttInfoJson(config, targetSpec, { cwd });
         return {
           isError: !result.ok,
@@ -460,6 +572,7 @@ export function createCladMcpServer(
       case "clad_mutate_specs": {
         const { crateDir, maxMutants, concurrency, format } =
           MutateSpecsArgs.parse(args);
+        assertInsideWorkspaceRoot(crateDir, workspaceRoot);
         const report = await runSpecMutationSuiteAsync(config, crateDir, {
           maxMutants,
           concurrency,
@@ -483,6 +596,7 @@ export function createCladMcpServer(
           concurrency,
           format,
         } = VerifyReceiptArgs.parse(args);
+        assertInsideWorkspaceRoot(crateDir, workspaceRoot);
         const receipt = await verifyCrateAndBuildReceiptAsync(config, crateDir, {
           requireSpecLock,
           runMutationChecks,
@@ -505,7 +619,9 @@ export function createCladMcpServer(
       case "clad_analyze_rust_migration": {
         const { rustFilePath, bootstrapOutDir, crateName } =
           AnalyzeRustMigrationArgs.parse(args);
+        assertInsideWorkspaceRoot(rustFilePath, workspaceRoot);
         if (bootstrapOutDir) {
+          assertInsideWorkspaceRoot(bootstrapOutDir, workspaceRoot);
           const bootstrapped = bootstrapRustDialectCrate(
             rustFilePath,
             bootstrapOutDir,

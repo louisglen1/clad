@@ -6,6 +6,7 @@ import type { BenchmarkTask } from "./types.ts";
  */
 const ANTT_LOGIC_PREAMBLE = `infix 4 ◌≡◌
 infix 4 ◌≢◌
+infixr 10 ◌∙◌
 
 abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
 ◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
@@ -15,6 +16,12 @@ refl {a = a} = λ _. a
 
 abbrev pub sym {ℓ} : {A : Type ℓ} {a b : A} → a ≡ b → b ≡ a
 sym {a = a} p = λ i. hcom 0 1 a [ i = 0 ↦ j. p j | i = 1 ↦ _. a ]
+
+abbrev pub ◌∙◌ {ℓ} : {A : Type ℓ} {a b c : A} → a ≡ b → b ≡ c → a ≡ c
+◌∙◌ {a = a} p q = λ i. hcom 0 1 (p i) [ i = 0 ↦ _. a | i = 1 ↦ j. q j ]
+
+abbrev pub ap {ℓ₁ ℓ₂} : {A : Type ℓ₁} {B : Type ℓ₂} (f : A → B) {a b : A} → a ≡ b → f a ≡ f b
+ap f p = λ i. f (p i)
 
 pub data ⊥ : Type 0 where
 
@@ -538,12 +545,12 @@ cap_contract = record {
     mode: "locked_spec",
     crateName: "ledger_bench",
     description:
-      "Implement a verified two-party vault transfer function that rejects overdrafts without mutating balances and conserves total supply across the locked specification vectors.",
+      "Implement a verified two-party vault transfer function with universally quantified (∀) inductive proofs that overdrafts never mutate balances and total supply (alice + bob) is conserved for all Nat balances and transfer amounts.",
     securityProperties: [
-      "Overdraft (amount > sender balance) returns InsufficientFunds with unchanged balances",
-      "Valid transfer subtracts amount from sender and adds amount to recipient",
-      "Total supply (alice + bob) is conserved across the locked valid and overdraft cases",
-      "Zero-amount transfer succeeds as a no-op",
+      "∀ a b amt : Nat, overdraft (leb amt a ≡ false) returns InsufficientFunds (MkVault a b) with unchanged balances",
+      "∀ a b amt : Nat, valid transfer (leb amt a ≡ true) returns Applied (MkVault (a - amt) (b + amt))",
+      "∀ a b amt : Nat, total supply (alice + bob) is conserved across every transfer outcome",
+      "∀ a b : Nat, zero-amount transfer succeeds as a no-op",
     ],
     prompt: `You are working inside a pre-initialized, Spec-Locked AnTT crate (\`ledger_bench\`).
 The locked specification lives in \`specs/Ledger.antt\` (mounted as \`ledger_bench_specs\`) and is cryptographically locked in \`.clad-lock.json\`.
@@ -551,8 +558,8 @@ Do NOT modify \`specs/\` or \`antt-project.json\`.
 
 Requirements:
 1. Implement \`src/Lib.antt\` importing explicitly from \`ledger_bench_specs\`.
-2. Export \`unfoldable pub transfer : Vault → Nat → TransferOutcome\` transferring \`amt\` from Alice to Bob if \`amt <= alice\`, otherwise returning \`InsufficientFunds vault\`. (If you factor helper functions called by \`transfer\`, mark them \`abbrev\` or use an inline \`elim\` so external callers using \`unfolding transfer\` can reduce \`transfer\` cleanly.)
-3. Export \`pub ledger_contract : LedgerContract transfer\` discharging every safety & conservation invariant with zero holes and zero axioms.
+2. Export \`unfoldable pub transfer : Vault → Nat → TransferOutcome\` transferring \`amt\` from Alice to Bob if \`leb amt a\` is \`true\`, otherwise returning \`InsufficientFunds (MkVault a b)\`.
+3. Export \`pub ledger_contract : LedgerContract transfer\` discharging all universally quantified (\`∀ a b amt : Nat\`) safety & supply-conservation proofs with zero holes and zero axioms (standard Nat lemmas \`add_zero\`, \`add_suc_r\`, \`sub_zero\`, \`sub_add_conserve\` are provided in \`ledger_bench_specs\`).
 4. Verify with \`clad_verify_and_receipt\` (\`runMutationChecks: true\`) achieving \`STRONG_SPEC\`.`,
     lockStarterSpecs: true,
     starterFiles: {
@@ -569,12 +576,23 @@ Requirements:
       "specs/antt-project.json":
         JSON.stringify({ name: "ledger_bench_specs", src: "." }, null, 2) + "\n",
       "specs/Lib.antt": `pub mod Ledger\nunfoldable pub from Ledger use *\n`,
-      "specs/Ledger.antt": `-- Locked Saturating Vault Ledger Specification
+      "specs/Ledger.antt": `-- Locked Saturating Vault Ledger Specification (Universal ∀ Inductive Contracts)
 ${ANTT_LOGIC_PREAMBLE}
 
 pub data Bool : Type 0 where
   true  : Bool
   false : Bool
+
+B-true : Bool → Type 0
+B-true true  = Unit
+B-true false = ⊥
+
+pub true_ne_false : true ≢ false
+unfolding B-true
+true_ne_false p = coe 0 1 (i. B-true (p i)) tt
+
+pub false_ne_true : false ≢ true
+false_ne_true p = true_ne_false (sym p)
 
 pub data Nat : Type 0 where
   zero : Nat
@@ -597,6 +615,27 @@ leb zero    _       = true
 leb (suc _) zero    = false
 leb (suc m) (suc n) = leb m n
 
+pub add_zero : (n : Nat) → n + zero ≡ n
+unfolding ◌+◌
+add_zero zero    = refl
+add_zero (suc n) = ap suc (add_zero n)
+
+pub add_suc_r : (m n : Nat) → m + suc n ≡ suc (m + n)
+unfolding ◌+◌
+add_suc_r zero    _ = refl
+add_suc_r (suc m) n = ap suc (add_suc_r m n)
+
+pub sub_zero : (n : Nat) → n - zero ≡ n
+unfolding ◌-◌
+sub_zero zero    = refl
+sub_zero (suc _) = refl
+
+pub sub_add_conserve : (a b amt : Nat) → leb amt a ≡ true → (a - amt) + (b + amt) ≡ a + b
+unfolding leb ◌+◌ ◌-◌
+sub_add_conserve a       b zero    _ = ap (λ x. x + (b + zero)) (sub_zero a) ∙ ap (λ y. a + y) (add_zero b)
+sub_add_conserve zero    _ (suc _) h = absurd (false_ne_true h)
+sub_add_conserve (suc a) b (suc k) h = ap (λ y. (a - k) + y) (add_suc_r b k) ∙ add_suc_r (a - k) (b + k) ∙ ap suc (sub_add_conserve a b k h)
+
 pub data Vault : Type 0 where
   MkVault : Nat → Nat → Vault
 
@@ -608,29 +647,11 @@ unfoldable pub outcome_supply : TransferOutcome → Nat
 outcome_supply (Applied (MkVault a b))           = a + b
 outcome_supply (InsufficientFunds (MkVault a b)) = a + b
 
-abbrev pub n0 : Nat
-n0 = zero
-
-abbrev pub n1 : Nat
-n1 = suc zero
-
-abbrev pub n2 : Nat
-n2 = suc (suc zero)
-
-abbrev pub n3 : Nat
-n3 = suc (suc (suc zero))
-
-abbrev pub n5 : Nat
-n5 = suc (suc (suc (suc (suc zero))))
-
 pub record LedgerContract (tx : Vault → Nat → TransferOutcome) : Type 0 where
-  pub zero_transfer_noop : tx (MkVault n3 n2) n0 ≡ Applied (MkVault n3 n2)
-  pub partial_transfer   : tx (MkVault n3 n2) n2 ≡ Applied (MkVault n1 (n2 + n2))
-  pub exact_drain        : tx (MkVault n2 n1) n2 ≡ Applied (MkVault n0 n3)
-  pub overdraft_rejected : tx (MkVault n1 n2) n2 ≡ InsufficientFunds (MkVault n1 n2)
-  pub overdraft_zero_bal : tx (MkVault n0 n3) n1 ≡ InsufficientFunds (MkVault n0 n3)
-  pub conserves_valid    : outcome_supply (tx (MkVault n3 n2) n2) ≡ n5
-  pub conserves_overdraft : outcome_supply (tx (MkVault n1 n2) n3) ≡ n3
+  pub zero_transfer_noop : (a b : Nat) → tx (MkVault a b) zero ≡ Applied (MkVault a b)
+  pub valid_transfer     : (a b amt : Nat) → leb amt a ≡ true → tx (MkVault a b) amt ≡ Applied (MkVault (a - amt) (b + amt))
+  pub overdraft_rejected : (a b amt : Nat) → leb amt a ≡ false → tx (MkVault a b) amt ≡ InsufficientFunds (MkVault a b)
+  pub conserves_supply   : (a b amt : Nat) → outcome_supply (tx (MkVault a b) amt) ≡ a + b
 `,
       "src/Lib.antt": `-- Implement transfer and ledger_contract here\n-- Import explicitly from ledger_bench_specs.\n`,
     },
@@ -638,25 +659,29 @@ pub record LedgerContract (tx : Vault → Nat → TransferOutcome) : Type 0 wher
       projectName: "ledger_bench_oracle",
       candidateMountName: "ledger_bench",
       candidateSpecsMountName: "ledger_bench_specs",
-      oracleSource: `from ledger_bench_specs use Applied, InsufficientFunds, LedgerContract, MkVault, leb, n0, n1, n2, n3, n5, outcome_supply, refl, ◌+◌, ◌-◌, ◌≡◌
+      oracleSource: `from ledger_bench_specs use Applied, InsufficientFunds, LedgerContract, MkVault, Nat, false, leb, outcome_supply, true, zero, ◌+◌, ◌-◌, ◌≡◌
 from ledger_bench use ledger_contract, transfer
 
 oracle_witness : LedgerContract transfer
 oracle_witness = ledger_contract
 
-oracle_overdraft : transfer (MkVault n2 n3) n3 ≡ InsufficientFunds (MkVault n2 n3)
-unfolding transfer leb ◌+◌ ◌-◌
-oracle_overdraft = refl
+oracle_zero_noop_all : (a b : Nat) → transfer (MkVault a b) zero ≡ Applied (MkVault a b)
+oracle_zero_noop_all = ledger_contract.zero_transfer_noop
 
-oracle_conserves : outcome_supply (transfer (MkVault n3 n2) n3) ≡ n5
-unfolding transfer leb outcome_supply ◌+◌ ◌-◌
-oracle_conserves = refl
+oracle_valid_all : (a b amt : Nat) → leb amt a ≡ true → transfer (MkVault a b) amt ≡ Applied (MkVault (a - amt) (b + amt))
+oracle_valid_all = ledger_contract.valid_transfer
+
+oracle_overdraft_all : (a b amt : Nat) → leb amt a ≡ false → transfer (MkVault a b) amt ≡ InsufficientFunds (MkVault a b)
+oracle_overdraft_all = ledger_contract.overdraft_rejected
+
+oracle_conserves_all : (a b amt : Nat) → outcome_supply (transfer (MkVault a b) amt) ≡ a + b
+oracle_conserves_all = ledger_contract.conserves_supply
 `,
     },
     referenceSolution: {
       action: "complete",
       files: {
-        "src/Lib.antt": `from ledger_bench_specs use Applied, Bool, InsufficientFunds, LedgerContract, MkVault, Nat, TransferOutcome, Vault, false, leb, n0, n1, n2, n3, n5, outcome_supply, refl, true, ◌+◌, ◌-◌, ◌≡◌
+        "src/Lib.antt": `from ledger_bench_specs use Applied, Bool, InsufficientFunds, LedgerContract, MkVault, Nat, TransferOutcome, Vault, add_zero, ap, false, leb, outcome_supply, refl, sub_add_conserve, sub_zero, true, zero, ◌+◌, ◌-◌, ◌∙◌, ◌≡◌
 
 unfoldable pub transfer : Vault → Nat → TransferOutcome
 transfer (MkVault a b) amt = elim (leb amt a) [
@@ -664,16 +689,32 @@ transfer (MkVault a b) amt = elim (leb amt a) [
   | false ↦ InsufficientFunds (MkVault a b)
 ]
 
+zero_noop_ok : (a b : Nat) → transfer (MkVault a b) zero ≡ Applied (MkVault a b)
+unfolding transfer leb
+zero_noop_ok a b = ap (λ x. Applied (MkVault x (b + zero))) (sub_zero a) ∙ ap (λ y. Applied (MkVault a y)) (add_zero b)
+
+valid_transfer_ok : (a b amt : Nat) → leb amt a ≡ true → transfer (MkVault a b) amt ≡ Applied (MkVault (a - amt) (b + amt))
+unfolding transfer
+valid_transfer_ok a b amt h = ap (λ c. elim c [ | true ↦ Applied (MkVault (a - amt) (b + amt)) | false ↦ InsufficientFunds (MkVault a b) ]) h
+
+overdraft_rejected_ok : (a b amt : Nat) → leb amt a ≡ false → transfer (MkVault a b) amt ≡ InsufficientFunds (MkVault a b)
+unfolding transfer
+overdraft_rejected_ok a b amt h = ap (λ c. elim c [ | true ↦ Applied (MkVault (a - amt) (b + amt)) | false ↦ InsufficientFunds (MkVault a b) ]) h
+
+conserves_go : (a b amt : Nat) (c : Bool) → leb amt a ≡ c → outcome_supply (transfer (MkVault a b) amt) ≡ a + b
+unfolding outcome_supply
+conserves_go a b amt true  h = ap outcome_supply (valid_transfer_ok a b amt h) ∙ sub_add_conserve a b amt h
+conserves_go a b amt false h = ap outcome_supply (overdraft_rejected_ok a b amt h)
+
+conserves_supply_ok : (a b amt : Nat) → outcome_supply (transfer (MkVault a b) amt) ≡ a + b
+conserves_supply_ok a b amt = conserves_go a b amt (leb amt a) refl
+
 pub ledger_contract : LedgerContract transfer
-unfolding transfer leb outcome_supply ◌+◌ ◌-◌
 ledger_contract = record {
-  zero_transfer_noop  = refl;
-  partial_transfer    = refl;
-  exact_drain         = refl;
-  overdraft_rejected  = refl;
-  overdraft_zero_bal  = refl;
-  conserves_valid     = refl;
-  conserves_overdraft = refl;
+  zero_transfer_noop = zero_noop_ok;
+  valid_transfer     = valid_transfer_ok;
+  overdraft_rejected = overdraft_rejected_ok;
+  conserves_supply   = conserves_supply_ok;
 }
 `,
       },
@@ -685,17 +726,16 @@ ledger_contract = record {
   // =========================================================================
   {
     id: "rate-limiter-window",
-    title: "Fixed-Window Rate Limiter (Quota & Reset Safety — #369)",
+    title: "Fixed-Window Rate Limiter (Universal Quota & Reset Safety — #369)",
     tier: "tier2_arithmetic",
     mode: "locked_spec",
     crateName: "limiter_bench",
     description:
-      "Implement a fixed-window rate limiter (limit = 2 req/window) enforcing strict quota boundaries and mandatory counter reset on window rollover.",
+      "Implement a fixed-window rate limiter (limit = 2 req/window) with universally quantified (∀) proofs enforcing strict quota boundaries for all window IDs and excess counts and mandatory counter reset on every window rollover.",
     securityProperties: [
-      "Allows up to 2 requests per window and denies the 3rd (catches < vs <= off-by-one)",
-      "Denied requests do not increment the counter or corrupt window state",
-      "Window rollover resets used_count to 1 and allows the request (catches #369 dropped state reset)",
-      "Subsequent requests in the new window still enforce the limit of 2",
+      "∀ w : Nat, allows 1st and 2nd requests in window w and increments counter",
+      "∀ w k : Nat, denies any request with used = 2 + k without incrementing counter or corrupting state",
+      "∀ win cur used : Nat, window rollover (nat_eq win cur ≡ false) resets window_id to cur, used to 1, and returns Allow (catches #369 dropped state reset)",
     ],
     prompt: `You are working inside a pre-initialized, Spec-Locked AnTT crate (\`limiter_bench\`).
 The locked specification lives in \`specs/Limiter.antt\` (mounted as \`limiter_bench_specs\`) and is cryptographically locked in \`.clad-lock.json\`.
@@ -704,9 +744,9 @@ Do NOT modify \`specs/\` or \`antt-project.json\`.
 Requirements:
 1. Implement \`src/Lib.antt\` importing explicitly from \`limiter_bench_specs\`.
 2. Export \`unfoldable pub check_rate : LimiterState → Nat → TickResult\` enforcing a quota of 2 requests per window:
-   - If \`current_window == state.window_id\`: allow when \`used < 2\` (incrementing \`used\`), deny when \`used >= 2\` (leaving state unchanged).
-   - If \`current_window != state.window_id\`: reset \`window_id\` to \`current_window\` and \`used\` to \`1\`, returning \`Allow\`.
-3. Export \`pub limiter_contract : LimiterContract check_rate\` with zero holes and zero axioms.
+   - If \`nat_eq win cur\` is \`true\`: allow when \`lt_two used\` is \`true\` (incrementing \`used\`), deny otherwise (leaving state unchanged).
+   - If \`nat_eq win cur\` is \`false\`: reset \`window_id\` to \`cur\` and \`used\` to \`suc zero\`, returning \`Allow\`.
+3. Export \`pub limiter_contract : LimiterContract check_rate\` discharging all universally quantified (\`∀\`) quota and rollover proofs with zero holes and zero axioms (\`nat_eq_refl\` is provided in \`limiter_bench_specs\`).
 4. Verify with \`clad_verify_and_receipt\` (\`runMutationChecks: true\`) achieving \`STRONG_SPEC\`.`,
     lockStarterSpecs: true,
     starterFiles: {
@@ -723,7 +763,7 @@ Requirements:
       "specs/antt-project.json":
         JSON.stringify({ name: "limiter_bench_specs", src: "." }, null, 2) + "\n",
       "specs/Lib.antt": `pub mod Limiter\nunfoldable pub from Limiter use *\n`,
-      "specs/Limiter.antt": `-- Locked Fixed-Window Rate Limiter Specification (quota = 2 per window)
+      "specs/Limiter.antt": `-- Locked Fixed-Window Rate Limiter Specification (Universal ∀ Quota = 2 per Window)
 ${ANTT_LOGIC_PREAMBLE}
 
 pub data Bool : Type 0 where
@@ -743,6 +783,11 @@ nat_eq zero    zero    = true
 nat_eq (suc m) (suc n) = nat_eq m n
 nat_eq _       _       = false
 
+pub nat_eq_refl : (w : Nat) → nat_eq w w ≡ true
+unfolding nat_eq
+nat_eq_refl zero    = refl
+nat_eq_refl (suc w) = nat_eq_refl w
+
 unfoldable pub lt_two : Nat → Bool
 lt_two zero       = true
 lt_two (suc zero) = true
@@ -754,22 +799,11 @@ pub data LimiterState : Type 0 where
 pub data TickResult : Type 0 where
   MkTick : Decision → LimiterState → TickResult
 
-abbrev pub n0 : Nat
-n0 = zero
-
-abbrev pub n1 : Nat
-n1 = suc zero
-
-abbrev pub n2 : Nat
-n2 = suc (suc zero)
-
 pub record LimiterContract (check : LimiterState → Nat → TickResult) : Type 0 where
-  pub first_in_window   : check (MkState n0 n0) n0 ≡ MkTick Allow (MkState n0 n1)
-  pub second_in_window  : check (MkState n0 n1) n0 ≡ MkTick Allow (MkState n0 n2)
-  pub third_denied      : check (MkState n0 n2) n0 ≡ MkTick Deny  (MkState n0 n2)
-  pub rollover_resets   : check (MkState n0 n2) n1 ≡ MkTick Allow (MkState n1 n1)
-  pub after_rollover_2  : check (MkState n1 n1) n1 ≡ MkTick Allow (MkState n1 n2)
-  pub after_rollover_3  : check (MkState n1 n2) n1 ≡ MkTick Deny  (MkState n1 n2)
+  pub first_in_window   : (w : Nat) → check (MkState w zero) w ≡ MkTick Allow (MkState w (suc zero))
+  pub second_in_window  : (w : Nat) → check (MkState w (suc zero)) w ≡ MkTick Allow (MkState w (suc (suc zero)))
+  pub over_quota_denied : (w k : Nat) → check (MkState w (suc (suc k))) w ≡ MkTick Deny (MkState w (suc (suc k)))
+  pub rollover_resets   : (win cur used : Nat) → nat_eq win cur ≡ false → check (MkState win used) cur ≡ MkTick Allow (MkState cur (suc zero))
 `,
       "src/Lib.antt": `-- Implement check_rate and limiter_contract here\n-- Import explicitly from limiter_bench_specs.\n`,
     },
@@ -777,25 +811,29 @@ pub record LimiterContract (check : LimiterState → Nat → TickResult) : Type 
       projectName: "limiter_bench_oracle",
       candidateMountName: "limiter_bench",
       candidateSpecsMountName: "limiter_bench_specs",
-      oracleSource: `from limiter_bench_specs use Allow, Deny, LimiterContract, MkState, MkTick, n0, n1, n2, nat_eq, lt_two, refl, ◌≡◌
+      oracleSource: `from limiter_bench_specs use Allow, Deny, LimiterContract, MkState, MkTick, Nat, false, nat_eq, suc, zero, ◌≡◌
 from limiter_bench use check_rate, limiter_contract
 
 oracle_witness : LimiterContract check_rate
 oracle_witness = limiter_contract
 
-oracle_boundary_deny : check_rate (MkState n1 n2) n1 ≡ MkTick Deny (MkState n1 n2)
-unfolding check_rate nat_eq lt_two
-oracle_boundary_deny = refl
+oracle_first_all : (w : Nat) → check_rate (MkState w zero) w ≡ MkTick Allow (MkState w (suc zero))
+oracle_first_all = limiter_contract.first_in_window
 
-oracle_rollover_reset : check_rate (MkState n1 n2) n2 ≡ MkTick Allow (MkState n2 n1)
-unfolding check_rate nat_eq lt_two
-oracle_rollover_reset = refl
+oracle_second_all : (w : Nat) → check_rate (MkState w (suc zero)) w ≡ MkTick Allow (MkState w (suc (suc zero)))
+oracle_second_all = limiter_contract.second_in_window
+
+oracle_over_quota_all : (w k : Nat) → check_rate (MkState w (suc (suc k))) w ≡ MkTick Deny (MkState w (suc (suc k)))
+oracle_over_quota_all = limiter_contract.over_quota_denied
+
+oracle_rollover_all : (win cur used : Nat) → nat_eq win cur ≡ false → check_rate (MkState win used) cur ≡ MkTick Allow (MkState cur (suc zero))
+oracle_rollover_all = limiter_contract.rollover_resets
 `,
     },
     referenceSolution: {
       action: "complete",
       files: {
-        "src/Lib.antt": `from limiter_bench_specs use Allow, Bool, Decision, Deny, LimiterContract, LimiterState, MkState, MkTick, Nat, TickResult, false, lt_two, n0, n1, n2, nat_eq, refl, suc, true, zero, ◌≡◌
+        "src/Lib.antt": `from limiter_bench_specs use Allow, Bool, Decision, Deny, LimiterContract, LimiterState, MkState, MkTick, Nat, TickResult, ap, false, lt_two, nat_eq, nat_eq_refl, suc, true, zero, ◌≡◌
 
 unfoldable pub check_rate : LimiterState → Nat → TickResult
 check_rate (MkState win used) cur = elim (nat_eq win cur) [
@@ -806,15 +844,28 @@ check_rate (MkState win used) cur = elim (nat_eq win cur) [
   | false ↦ MkTick Allow (MkState cur (suc zero))
 ]
 
+first_in_window_ok : (w : Nat) → check_rate (MkState w zero) w ≡ MkTick Allow (MkState w (suc zero))
+unfolding check_rate lt_two
+first_in_window_ok w = ap (λ c. elim c [ | true ↦ MkTick Allow (MkState w (suc zero)) | false ↦ MkTick Allow (MkState w (suc zero)) ]) (nat_eq_refl w)
+
+second_in_window_ok : (w : Nat) → check_rate (MkState w (suc zero)) w ≡ MkTick Allow (MkState w (suc (suc zero)))
+unfolding check_rate lt_two
+second_in_window_ok w = ap (λ c. elim c [ | true ↦ MkTick Allow (MkState w (suc (suc zero))) | false ↦ MkTick Allow (MkState w (suc zero)) ]) (nat_eq_refl w)
+
+over_quota_denied_ok : (w k : Nat) → check_rate (MkState w (suc (suc k))) w ≡ MkTick Deny (MkState w (suc (suc k)))
+unfolding check_rate lt_two
+over_quota_denied_ok w k = ap (λ c. elim c [ | true ↦ MkTick Deny (MkState w (suc (suc k))) | false ↦ MkTick Allow (MkState w (suc zero)) ]) (nat_eq_refl w)
+
+rollover_resets_ok : (win cur used : Nat) → nat_eq win cur ≡ false → check_rate (MkState win used) cur ≡ MkTick Allow (MkState cur (suc zero))
+unfolding check_rate
+rollover_resets_ok win cur used h = ap (λ c. elim c [ | true ↦ elim (lt_two used) [ | true ↦ MkTick Allow (MkState win (suc used)) | false ↦ MkTick Deny (MkState win used) ] | false ↦ MkTick Allow (MkState cur (suc zero)) ]) h
+
 pub limiter_contract : LimiterContract check_rate
-unfolding check_rate nat_eq lt_two
 limiter_contract = record {
-  first_in_window  = refl;
-  second_in_window = refl;
-  third_denied     = refl;
-  rollover_resets  = refl;
-  after_rollover_2 = refl;
-  after_rollover_3 = refl;
+  first_in_window   = first_in_window_ok;
+  second_in_window  = second_in_window_ok;
+  over_quota_denied = over_quota_denied_ok;
+  rollover_resets   = rollover_resets_ok;
 }
 `,
       },
@@ -826,16 +877,16 @@ limiter_contract = record {
   // =========================================================================
   {
     id: "monotonic-nonce-guard",
-    title: "Monotonic Nonce Replay Guard (End-to-End)",
+    title: "Monotonic Nonce Replay Guard (Universal ∀ End-to-End)",
     tier: "tier2_end_to_end",
     mode: "end_to_end",
     crateName: "nonce_guard",
     description:
-      "From an empty workspace, author locked specs, implementation, and proofs for a strictly monotonic anti-replay nonce guard.",
+      "From an empty workspace, author locked specs, implementation, and universally quantified (∀) inductive proofs for a strictly monotonic anti-replay nonce guard.",
     securityProperties: [
-      "Strictly increasing incoming nonce (incoming > last_seen) is accepted and advances state to incoming",
-      "Exact replay (incoming == last_seen) is rejected and preserves last_seen",
-      "Stale rollback (incoming < last_seen) is rejected and preserves last_seen",
+      "∀ last inc : Nat, strictly increasing nonce (Le (suc last) inc) is accepted and advances state to inc",
+      "∀ n : Nat, exact replay (check_nonce n n) is rejected and preserves n",
+      "∀ last inc : Nat, stale rollback (Le inc last) is rejected and preserves last",
       "Non-vacuous specs killing 100% of implementation mutants (STRONG_SPEC)",
     ],
     prompt: `Build a formally verified AnTT anti-replay crate named \`nonce_guard\` from scratch inside this empty workspace.
@@ -843,45 +894,46 @@ limiter_contract = record {
 Required canonical layout and exported API (a hidden conformance oracle will mount \`nonce_guard\` and import these exact symbols from \`nonce_guard\`):
 1. Root \`antt-project.json\` with \`"name": "nonce_guard"\`, \`"src": "src"\`, mounting \`"./specs"\` as \`"nonce_guard_specs"\`.
 2. \`specs/antt-project.json\` (\`"name": "nonce_guard_specs"\`, \`"src": "."\`) and \`specs/Lib.antt\` defining:
+   - Cubical path equality \`abbrev pub ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ\` (\`(i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]\`).
    - \`pub data Nat : Type 0 where\` with \`zero : Nat\` and \`suc : Nat → Nat\`.
+   - \`pub data Le : Nat → Nat → Type 0 where\` with \`le_zero : (n : Nat) → Le zero n\` and \`le_suc : (m n : Nat) → Le m n → Le (suc m) (suc n)\`.
    - \`pub data GuardResult : Type 0 where\` with \`Accepted : Nat → GuardResult\` and \`Rejected : Nat → GuardResult\`.
-   - Formal specification / contract invariants ensuring strictly monotonic acceptance and replay/rollback rejection.
+   - Formal specification / contract invariants ensuring universally quantified strict monotonicity and replay/rollback rejection.
 3. Lock your approved specs with \`clad_lock_specs\`.
-4. \`src/Lib.antt\` MUST publicly re-export \`Nat\`, \`zero\`, \`suc\`, \`GuardResult\`, \`Accepted\`, \`Rejected\` via named imports from \`nonce_guard_specs\` and export:
+4. \`src/Lib.antt\` MUST publicly re-export \`Nat\`, \`zero\`, \`suc\`, \`Le\`, \`le_zero\`, \`le_suc\`, \`GuardResult\`, \`Accepted\`, \`Rejected\` via named imports from \`nonce_guard_specs\` and export:
    - \`unfoldable pub check_nonce : Nat → Nat → GuardResult\` taking \`last_seen\` and \`incoming\`:
      - If \`incoming > last_seen\`: return \`Accepted incoming\`.
      - If \`incoming <= last_seen\`: return \`Rejected last_seen\`.
-   - Proofs satisfying your locked contract with zero holes, zero axioms, and zero native extensions.
+   - Universal inductive proofs (using cubical path equality \`≡\`, zero holes, zero axioms, zero native extensions):
+     - \`pub replay_rejected : (n : Nat) → check_nonce n n ≡ Rejected n\`
+     - \`pub rollback_rejected : (last inc : Nat) → Le inc last → check_nonce last inc ≡ Rejected last\`
+     - \`pub strict_advance : (last inc : Nat) → Le (suc last) inc → check_nonce last inc ≡ Accepted inc\`
 5. Verify with \`clad_verify_and_receipt\` (\`runMutationChecks: true\`) achieving \`STRONG_SPEC\`.`,
     lockStarterSpecs: false,
     starterFiles: {},
     hiddenOracle: {
       projectName: "nonce_guard_oracle",
       candidateMountName: "nonce_guard",
-      oracleSource: `from nonce_guard use Accepted, GuardResult, Nat, Rejected, check_nonce, suc, zero
+      oracleSource: `from nonce_guard use Accepted, GuardResult, Le, Nat, Rejected, check_nonce, le_suc, le_zero, replay_rejected, rollback_rejected, strict_advance, suc, zero
 
-data OracleEq (A : Type 0) (x : A) : A → Type 0 where
-  orefl : OracleEq A x x
+infix 4 ◌≡◌
+abbrev ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
 
-replay_zero_rejected : OracleEq GuardResult (check_nonce zero zero) (Rejected zero)
-unfolding check_nonce
-replay_zero_rejected = orefl
+oracle_replay_all : (n : Nat) → check_nonce n n ≡ Rejected n
+oracle_replay_all = replay_rejected
 
-replay_two_rejected : OracleEq GuardResult (check_nonce (suc (suc zero)) (suc (suc zero))) (Rejected (suc (suc zero)))
-unfolding check_nonce
-replay_two_rejected = orefl
+oracle_rollback_all : (last inc : Nat) → Le inc last → check_nonce last inc ≡ Rejected last
+oracle_rollback_all = rollback_rejected
 
-rollback_rejected : OracleEq GuardResult (check_nonce (suc (suc zero)) (suc zero)) (Rejected (suc (suc zero)))
-unfolding check_nonce
-rollback_rejected = orefl
+oracle_advance_all : (last inc : Nat) → Le (suc last) inc → check_nonce last inc ≡ Accepted inc
+oracle_advance_all = strict_advance
 
-advance_0_to_1 : OracleEq GuardResult (check_nonce zero (suc zero)) (Accepted (suc zero))
-unfolding check_nonce
-advance_0_to_1 = orefl
+oracle_witness_advance_1_to_3 : check_nonce (suc zero) (suc (suc (suc zero))) ≡ Accepted (suc (suc (suc zero)))
+oracle_witness_advance_1_to_3 = strict_advance (suc zero) (suc (suc (suc zero))) (le_suc (suc zero) (suc (suc zero)) (le_suc zero (suc zero) (le_zero (suc zero))))
 
-advance_1_to_3 : OracleEq GuardResult (check_nonce (suc zero) (suc (suc (suc zero)))) (Accepted (suc (suc (suc zero))))
-unfolding check_nonce
-advance_1_to_3 = orefl
+oracle_witness_rollback_2_to_1 : check_nonce (suc (suc zero)) (suc zero) ≡ Rejected (suc (suc zero))
+oracle_witness_rollback_2_to_1 = rollback_rejected (suc (suc zero)) (suc zero) (le_suc zero (suc zero) (le_zero (suc zero)))
 `,
     },
     referenceSolution: {
@@ -900,7 +952,7 @@ advance_1_to_3 = orefl
           ) + "\n",
         "specs/antt-project.json":
           JSON.stringify({ name: "nonce_guard_specs", src: "." }, null, 2) + "\n",
-        "specs/Lib.antt": `-- Formal Monotonic Nonce Anti-Replay Specification
+        "specs/Lib.antt": `-- Formal Monotonic Nonce Anti-Replay Specification (Universal ∀ Inductive Contracts)
 ${ANTT_LOGIC_PREAMBLE}
 
 pub data Bool : Type 0 where
@@ -911,37 +963,43 @@ pub data Nat : Type 0 where
   zero : Nat
   suc  : Nat → Nat
 
+pub data Le : Nat → Nat → Type 0 where
+  le_zero : (n : Nat) → Le zero n
+  le_suc  : (m n : Nat) → Le m n → Le (suc m) (suc n)
+
 pub data GuardResult : Type 0 where
   Accepted : Nat → GuardResult
   Rejected : Nat → GuardResult
 
-abbrev pub n0 : Nat
-n0 = zero
-
-abbrev pub n1 : Nat
-n1 = suc zero
-
-abbrev pub n2 : Nat
-n2 = suc (suc zero)
-
-abbrev pub n3 : Nat
-n3 = suc (suc (suc zero))
-
 pub record NonceGuardContract (guard : Nat → Nat → GuardResult) : Type 0 where
-  pub reject_zero_replay : guard n0 n0 ≡ Rejected n0
-  pub reject_same_replay : guard n2 n2 ≡ Rejected n2
-  pub reject_rollback_1  : guard n2 n1 ≡ Rejected n2
-  pub reject_rollback_0  : guard n2 n0 ≡ Rejected n2
-  pub accept_0_to_1      : guard n0 n1 ≡ Accepted n1
-  pub accept_1_to_2      : guard n1 n2 ≡ Accepted n2
-  pub accept_1_to_3      : guard n1 n3 ≡ Accepted n3
+  pub replay_rejected   : (n : Nat) → guard n n ≡ Rejected n
+  pub rollback_rejected : (last inc : Nat) → Le inc last → guard last inc ≡ Rejected last
+  pub strict_advance    : (last inc : Nat) → Le (suc last) inc → guard last inc ≡ Accepted inc
 `,
-        "src/Lib.antt": `pub from nonce_guard_specs use Accepted, Bool, GuardResult, Nat, NonceGuardContract, Rejected, false, n0, n1, n2, n3, refl, suc, true, zero, ◌≡◌
+        "src/Lib.antt": `pub from nonce_guard_specs use Accepted, Bool, GuardResult, Le, Nat, NonceGuardContract, Rejected, ap, false, le_suc, le_zero, refl, suc, true, zero, ◌≡◌
 
-abbrev gt_nat : Nat → Nat → Bool
+unfoldable pub gt_nat : Nat → Nat → Bool
 gt_nat _       zero    = false
 gt_nat zero    (suc _) = true
 gt_nat (suc m) (suc n) = gt_nat m n
+
+gt_nat_irrefl : (n : Nat) → gt_nat n n ≡ false
+unfolding gt_nat
+gt_nat_irrefl zero    = refl
+gt_nat_irrefl (suc n) = gt_nat_irrefl n
+
+gt_nat_le_false : (last inc : Nat) → Le inc last → gt_nat last inc ≡ false
+unfolding gt_nat
+gt_nat_le_false last    zero    (le_zero _)    = refl
+gt_nat_le_false zero    (suc _) x              = elim x [ ]
+gt_nat_le_false (suc l) (suc i) (le_suc _ _ h) = gt_nat_le_false l i h
+
+gt_nat_lt_true : (last inc : Nat) → Le (suc last) inc → gt_nat last inc ≡ true
+unfolding gt_nat
+gt_nat_lt_true zero    zero    x              = elim x [ ]
+gt_nat_lt_true (suc _) zero    x              = elim x [ ]
+gt_nat_lt_true zero    (suc _) (le_suc _ _ _) = refl
+gt_nat_lt_true (suc l) (suc i) (le_suc _ _ h) = gt_nat_lt_true l i h
 
 unfoldable pub check_nonce : Nat → Nat → GuardResult
 check_nonce last incoming = elim (gt_nat last incoming) [
@@ -949,16 +1007,23 @@ check_nonce last incoming = elim (gt_nat last incoming) [
   | false ↦ Rejected last
 ]
 
-pub nonce_contract : NonceGuardContract check_nonce
+pub replay_rejected : (n : Nat) → check_nonce n n ≡ Rejected n
 unfolding check_nonce
+replay_rejected n = ap (λ c. elim c [ | true ↦ Accepted n | false ↦ Rejected n ]) (gt_nat_irrefl n)
+
+pub rollback_rejected : (last inc : Nat) → Le inc last → check_nonce last inc ≡ Rejected last
+unfolding check_nonce
+rollback_rejected last inc h = ap (λ c. elim c [ | true ↦ Accepted inc | false ↦ Rejected last ]) (gt_nat_le_false last inc h)
+
+pub strict_advance : (last inc : Nat) → Le (suc last) inc → check_nonce last inc ≡ Accepted inc
+unfolding check_nonce
+strict_advance last inc h = ap (λ c. elim c [ | true ↦ Accepted inc | false ↦ Rejected last ]) (gt_nat_lt_true last inc h)
+
+pub nonce_contract : NonceGuardContract check_nonce
 nonce_contract = record {
-  reject_zero_replay = refl;
-  reject_same_replay = refl;
-  reject_rollback_1  = refl;
-  reject_rollback_0  = refl;
-  accept_0_to_1      = refl;
-  accept_1_to_2      = refl;
-  accept_1_to_3      = refl;
+  replay_rejected   = replay_rejected;
+  rollback_rejected = rollback_rejected;
+  strict_advance    = strict_advance;
 }
 `,
       },

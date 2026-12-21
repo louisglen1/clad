@@ -35,6 +35,7 @@ export class AnthropicProvider implements LLMProvider {
         "x-api-key": this.apiKey,
         "anthropic-version": "2023-06-01",
       },
+      signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({
         model: this.model,
         max_tokens: request.maxTokens ?? 4096,
@@ -44,7 +45,15 @@ export class AnthropicProvider implements LLMProvider {
       }),
     });
 
-    const body = (await response.json()) as AnthropicApiResponse;
+    const rawText = await response.text();
+    let body: AnthropicApiResponse;
+    try {
+      body = JSON.parse(rawText) as AnthropicApiResponse;
+    } catch {
+      throw new Error(
+        `Anthropic API non-JSON response (${response.status}): ${rawText.slice(0, 300)}`
+      );
+    }
     if (!response.ok) {
       throw new Error(
         `Anthropic API error (${response.status}): ${body.error?.message ?? JSON.stringify(body)}`

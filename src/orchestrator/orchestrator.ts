@@ -8,13 +8,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { HarnessConfig } from "../core/config.ts";
 import { verifyCrateAndBuildReceipt } from "../core/receipt.ts";
 import { formatSkillsForPrompt, loadForkSkills } from "../core/skills.ts";
 import {
   createSpecLock,
+  isLockedConfigPath,
   loadSpecLock,
   verifySpecLock,
 } from "../core/spec-lock.ts";
@@ -114,7 +115,7 @@ function safeResolveInside(crateDir: string, relPath: string): string {
     ? realpathSync(resolve(crateDir))
     : resolve(crateDir);
   const target = resolve(absRoot, relPath);
-  if (!target.startsWith(absRoot + "/")) {
+  if (!target.startsWith(absRoot + sep)) {
     throw new Error(`Path traversal rejected: "${relPath}" escapes crate root`);
   }
   // Check deepest existing ancestor against realpath to prevent symlink escapes
@@ -126,7 +127,7 @@ function safeResolveInside(crateDir: string, relPath: string): string {
   }
   if (existsSync(probe)) {
     const realProbe = realpathSync(probe);
-    if (realProbe !== absRoot && !realProbe.startsWith(absRoot + "/")) {
+    if (realProbe !== absRoot && !realProbe.startsWith(absRoot + sep)) {
       throw new Error(`Symlink escape rejected: "${relPath}" resolves outside crate root`);
     }
     if (probe === target && lstatSync(target).isSymbolicLink()) {
@@ -406,30 +407,41 @@ export class CentralOrchestrator {
         };
       }
 
-      // Guardrail 1: Block direct writes to `specs/`, lock files, or locked project manifests (case-insensitive for APFS/Windows safety)
+      // Guardrail 1: Block direct writes to `specs/`, `lemmas/`, lock files, or any project/build manifest (case-insensitive for APFS/Windows safety)
       const lockedConfigPaths = new Set(
         Object.keys(manifest.configFiles ?? {}).map((p) => p.toLowerCase())
       );
       const absCrateRoot = existsSync(resolve(crateDir))
         ? realpathSync(resolve(crateDir))
         : resolve(crateDir);
-      const forbiddenWrite = data.files.find((f) => {
-        const normRel = relative(
-          absCrateRoot,
-          safeResolveInside(crateDir, f.path)
-        ).toLowerCase();
-        return (
+      let policyError: string | null = null;
+      for (const f of data.files) {
+        let resolvedDest: string;
+        try {
+          resolvedDest = safeResolveInside(crateDir, f.path);
+        } catch (err) {
+          policyError = `POLICY VIOLATION: ${err instanceof Error ? err.message : String(err)}`;
+          break;
+        }
+        const normRel = relative(absCrateRoot, resolvedDest)
+          .replace(/\\/g, "/")
+          .toLowerCase();
+        if (
           normRel.startsWith("specs/") ||
+          normRel.startsWith("lemmas/") ||
           normRel === ".clad-lock.json" ||
           normRel === ".rattle-lock.json" ||
           normRel.includes("/specs/") ||
-          lockedConfigPaths.has(normRel)
-        );
-      });
-      if (forbiddenWrite) {
-        lastDiagnostics = [
-          `POLICY VIOLATION: Attempted to modify locked file "${forbiddenWrite.path}". Specs and locked project manifests are immutable.`,
-        ];
+          normRel.includes("/lemmas/") ||
+          lockedConfigPaths.has(normRel) ||
+          isLockedConfigPath(normRel)
+        ) {
+          policyError = `POLICY VIOLATION: Attempted to modify or add locked spec/manifest file "${f.path}". Specs and project/build manifests are immutable.`;
+          break;
+        }
+      }
+      if (policyError) {
+        lastDiagnostics = [policyError];
         continue;
       }
 
@@ -445,17 +457,25 @@ export class CentralOrchestrator {
         }
       };
 
-      for (const file of data.files) {
-        const dest = safeResolveInside(crateDir, file.path);
-        if (!backups.has(dest)) {
-          try {
-            backups.set(dest, readFileSync(dest, "utf8"));
-          } catch {
-            backups.set(dest, null);
+      try {
+        for (const file of data.files) {
+          const dest = safeResolveInside(crateDir, file.path);
+          if (!backups.has(dest)) {
+            try {
+              backups.set(dest, readFileSync(dest, "utf8"));
+            } catch {
+              backups.set(dest, null);
+            }
           }
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, file.content, "utf8");
         }
-        mkdirSync(dirname(dest), { recursive: true });
-        writeFileSync(dest, file.content, "utf8");
+      } catch (err) {
+        rollbackWrites();
+        lastDiagnostics = [
+          `WRITE ERROR (rolled back): ${err instanceof Error ? err.message : String(err)}`,
+        ];
+        continue;
       }
 
       // Guardrail 2: Cryptographic Spec-Lock verification

@@ -1,7 +1,39 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
 export type LLMProviderName = "anthropic" | "openai" | "gemini" | "mock";
+
+const VALID_LLM_PROVIDERS = new Set<LLMProviderName>([
+  "anthropic",
+  "openai",
+  "gemini",
+  "mock",
+]);
+
+function nonEmpty(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function parseProviderName(raw: string | undefined): LLMProviderName | undefined {
+  const val = nonEmpty(raw);
+  if (!val) return undefined;
+  if (!VALID_LLM_PROVIDERS.has(val as LLMProviderName)) {
+    throw new Error(
+      `Invalid CLAD_LLM_PROVIDER "${val}". Must be one of: anthropic, openai, gemini, mock.`
+    );
+  }
+  return val as LLMProviderName;
+}
 
 export type SubagentRole =
   | "planner"
@@ -42,8 +74,9 @@ function firstExisting(
   candidates: Array<{ path: string | null | undefined; source: string }>
 ): ResolvedBinary {
   for (const c of candidates) {
-    if (c.path && existsSync(c.path)) {
-      return { path: resolve(c.path), source: c.source };
+    const p = nonEmpty(c.path);
+    if (p && isRegularFile(p)) {
+      return { path: resolve(p), source: c.source };
     }
   }
   return { path: null, source: "none" };
@@ -78,13 +111,14 @@ function defaultModelForProvider(provider: LLMProviderName): string {
  * - Multi-provider LLM keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) + per-role models
  */
 export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfig {
-  const home = process.env.HOME ?? "";
+  const home = nonEmpty(process.env.HOME);
   const repoCandidates = [
-    overrides.rattleRepoPath,
-    process.env.CLAD_RATTLE_REPO,
-    process.env.RATTLE_REPO_PATH,
-    resolve(home, "Projects", "rattle-clad"),
-    resolve(home, "Projects", "rattle"),
+    nonEmpty(overrides.rattleRepoPath),
+    nonEmpty(process.env.CLAD_RATTLE_REPO),
+    nonEmpty(process.env.RATTLE_REPO_PATH),
+    ...(home
+      ? [resolve(home, "Projects", "rattle-clad"), resolve(home, "Projects", "rattle")]
+      : []),
   ].filter((p): p is string => Boolean(p));
 
   const discoveredRepo =
@@ -191,10 +225,11 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
         ]);
 
   const dockerImage =
-    overrides.rattleDockerImage ??
-    process.env.CLAD_DOCKER_IMAGE ??
-    process.env.RATTLE_DOCKER_IMAGE ??
-    null;
+    overrides.rattleDockerImage !== undefined
+      ? nonEmpty(overrides.rattleDockerImage) ?? null
+      : nonEmpty(process.env.CLAD_DOCKER_IMAGE) ??
+        nonEmpty(process.env.RATTLE_DOCKER_IMAGE) ??
+        null;
 
   const forkSource =
     overrides.forkSource ??
@@ -210,29 +245,32 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
 
   const llmProvider: LLMProviderName =
     overrides.llmProvider ??
-    (process.env.CLAD_LLM_PROVIDER as LLMProviderName | undefined) ??
-    (process.env.RATTLE_HARNESS_PROVIDER as LLMProviderName | undefined) ??
-    (process.env.ANTHROPIC_API_KEY
+    parseProviderName(process.env.CLAD_LLM_PROVIDER) ??
+    parseProviderName(process.env.RATTLE_HARNESS_PROVIDER) ??
+    (nonEmpty(process.env.ANTHROPIC_API_KEY)
       ? "anthropic"
-      : process.env.OPENAI_API_KEY
+      : nonEmpty(process.env.OPENAI_API_KEY)
         ? "openai"
-        : process.env.GEMINI_API_KEY
+        : nonEmpty(process.env.GEMINI_API_KEY)
           ? "gemini"
           : "anthropic");
 
   const llmModel =
-    overrides.llmModel ??
-    process.env.CLAD_LLM_MODEL ??
-    process.env.RATTLE_HARNESS_MODEL ??
+    nonEmpty(overrides.llmModel) ??
+    nonEmpty(process.env.CLAD_LLM_MODEL) ??
+    nonEmpty(process.env.RATTLE_HARNESS_MODEL) ??
     defaultModelForProvider(llmProvider);
 
   const roleModels: RoleModelOverrides = {
-    planner: overrides.roleModels?.planner ?? process.env.CLAD_PLANNER_MODEL,
-    specAuthor: overrides.roleModels?.specAuthor ?? process.env.CLAD_SPEC_MODEL,
+    planner: nonEmpty(overrides.roleModels?.planner) ?? nonEmpty(process.env.CLAD_PLANNER_MODEL),
+    specAuthor:
+      nonEmpty(overrides.roleModels?.specAuthor) ?? nonEmpty(process.env.CLAD_SPEC_MODEL),
     implementer:
-      overrides.roleModels?.implementer ?? process.env.CLAD_IMPLEMENTER_MODEL,
+      nonEmpty(overrides.roleModels?.implementer) ??
+      nonEmpty(process.env.CLAD_IMPLEMENTER_MODEL),
     securityReviewer:
-      overrides.roleModels?.securityReviewer ?? process.env.CLAD_REVIEWER_MODEL,
+      nonEmpty(overrides.roleModels?.securityReviewer) ??
+      nonEmpty(process.env.CLAD_REVIEWER_MODEL),
   };
 
   return {
@@ -248,19 +286,19 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
     roleModels,
     anthropicApiKey:
       overrides.anthropicApiKey !== undefined
-        ? overrides.anthropicApiKey
-        : process.env.ANTHROPIC_API_KEY ?? null,
+        ? nonEmpty(overrides.anthropicApiKey) ?? null
+        : nonEmpty(process.env.ANTHROPIC_API_KEY) ?? null,
     openaiApiKey:
       overrides.openaiApiKey !== undefined
-        ? overrides.openaiApiKey
-        : process.env.OPENAI_API_KEY ?? null,
+        ? nonEmpty(overrides.openaiApiKey) ?? null
+        : nonEmpty(process.env.OPENAI_API_KEY) ?? null,
     openaiBaseUrl:
-      overrides.openaiBaseUrl ??
-      process.env.OPENAI_BASE_URL ??
+      nonEmpty(overrides.openaiBaseUrl) ??
+      nonEmpty(process.env.OPENAI_BASE_URL) ??
       "https://api.openai.com/v1",
     geminiApiKey:
       overrides.geminiApiKey !== undefined
-        ? overrides.geminiApiKey
-        : process.env.GEMINI_API_KEY ?? null,
+        ? nonEmpty(overrides.geminiApiKey) ?? null
+        : nonEmpty(process.env.GEMINI_API_KEY) ?? null,
   };
 }

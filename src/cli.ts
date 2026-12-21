@@ -28,15 +28,15 @@ function printHelp(): void {
 
 Usage:
   clad doctor                                    Inspect discovered Rattle/AnTT fork, skills & LLM config
-  clad init <dir> [--name <name>] [--bazel] [--json]
+  clad init <dir> [--name <name>] [--bazel] [--force] [--json]
                                                  Scaffold a canonical, immediately verifiable AnTT crate layout
   clad run "<objective>" --dir <crateDir> [--yes] [--mutate] [--max-iter N] [--max-mutants N] [--out <file>] [--json]
                                                  Run full verified pipeline: Plan -> Spec -> Human Lock -> Prove -> Review -> Receipt
-  clad migrate <file.rs> [--dir <outDir>] [--bootstrap] [--yes] [--mutate] [--json]
+  clad migrate <file.rs> [--dir <outDir>] [--bootstrap] [--force] [--yes] [--mutate] [--json]
                                                  Analyze Rust code or incrementally port to Rattle (#![dialect(Rust)] or full contracted)
   clad lock <crateDir> [--readonly]              Cryptographically lock specs/ and .rt contracts
   clad unlock <crateDir>                         Restore write permissions on locked specs/
-  clad check <path.antt>                         Run deterministic antt check --no-cache
+  clad check <path.antt> [--allow-holes]         Run deterministic antt check --no-cache
   clad mutate <crateDir> [--json] [--max N] [--concurrency N]
                                                  Run parallel Spec Mutation Testing (Contract Coverage Score)
   clad verify <crateDir> [--mutate] [--max N] [--concurrency N] [--json] [--no-require-lock]
@@ -55,20 +55,37 @@ Environment:
 }
 
 function getFlagValue(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx !== -1 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
-    return args[idx + 1];
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (tok === flag) {
+      return args[i + 1];
+    }
+    if (tok.startsWith(prefix)) {
+      return tok.slice(prefix.length);
+    }
   }
   return undefined;
 }
 
+function hasFlag(args: string[], flag: string): boolean {
+  const prefix = `${flag}=`;
+  return args.some((tok) => tok === flag || tok.startsWith(prefix));
+}
+
 function parseIntFlag(args: string[], flag: string, fallback: number): number {
+  if (!hasFlag(args, flag)) return fallback;
   const raw = getFlagValue(args, flag);
-  if (raw) {
-    const n = Number(raw);
-    if (Number.isInteger(n) && n > 0) return n;
+  if (!raw || !/^[1-9][0-9]*$/.test(raw)) {
+    console.error(`Invalid value for ${flag}: expected a positive integer, got "${raw ?? ""}"`);
+    process.exit(2);
   }
-  return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    console.error(`Invalid value for ${flag}: expected a positive integer, got "${raw}"`);
+    process.exit(2);
+  }
+  return n;
 }
 
 function collectPositionalArgs(
@@ -82,7 +99,7 @@ function collectPositionalArgs(
       i++;
       continue;
     }
-    if (tok.startsWith("--")) continue;
+    if (tok.startsWith("--") || tok === "-h" || tok === "-v") continue;
     out.push(tok);
   }
   return out;
@@ -128,14 +145,15 @@ async function main(): Promise<void> {
       const rest = args.slice(1);
       const crateName = getFlagValue(rest, "--name");
       const includeBazel = rest.includes("--bazel");
+      const overwrite = rest.includes("--force");
       const asJson = rest.includes("--json");
       const positional = collectPositionalArgs(rest, new Set(["--name"]));
       const crateDir = positional[0];
       if (!crateDir) {
-        console.error("Usage: clad init <dir> [--name <name>] [--bazel] [--json]");
+        console.error("Usage: clad init <dir> [--name <name>] [--bazel] [--force] [--json]");
         process.exit(1);
       }
-      const res = initAnTTCrate(crateDir, crateName, { includeBazel });
+      const res = initAnTTCrate(crateDir, crateName, { includeBazel, overwrite });
       console.log(
         asJson
           ? JSON.stringify(res, null, 2)
@@ -280,7 +298,9 @@ async function main(): Promise<void> {
 
       // Fast deterministic #![dialect(Rust)] bootstrap mode (no LLM needed)
       if (isBootstrap) {
-        const res = bootstrapRustDialectCrate(rustFile, outDir);
+        const res = bootstrapRustDialectCrate(rustFile, outDir, undefined, {
+          overwrite: rest.includes("--force"),
+        });
         console.log(
           asJson
             ? JSON.stringify(res, null, 2)
@@ -435,7 +455,12 @@ async function main(): Promise<void> {
     }
 
     case "plan": {
-      const objective = args.slice(1).join(" ").trim();
+      const rest = args.slice(1);
+      if (rest.includes("--help") || rest.includes("-h")) {
+        console.log('Usage: clad plan "<objective>"');
+        return;
+      }
+      const objective = rest.join(" ").trim();
       if (!objective) {
         console.error('Usage: clad plan "<objective>"');
         process.exit(1);

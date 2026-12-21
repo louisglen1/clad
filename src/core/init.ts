@@ -1,9 +1,11 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
 export interface InitCrateOptions {
   /** Include a minimal `BUILD.bazel` for Rattle builds (default: false). */
   includeBazel?: boolean;
+  /** Allow overwriting existing scaffold files (default: false). */
+  overwrite?: boolean;
 }
 
 export interface InitCrateResult {
@@ -117,6 +119,21 @@ rattle_library(
 )
 `,
     });
+  }
+
+  // Check for existing files or symlinks before writing to prevent accidental overwrite
+  for (const f of files) {
+    const dest = join(absDir, f.rel);
+    if (existsSync(dest)) {
+      if (lstatSync(dest).isSymbolicLink()) {
+        throw new Error(`Refusing to write to symbolic link "${f.rel}"`);
+      }
+      if (!options.overwrite) {
+        throw new Error(
+          `Refusing to overwrite existing file "${f.rel}" in ${absDir}. Pass overwrite/force to replace existing files.`
+        );
+      }
+    }
   }
 
   const filesWritten: string[] = [];

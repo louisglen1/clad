@@ -1,14 +1,22 @@
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import {
+  findSymlinksInCrate,
+  stripCommentsAndStringsForContractScan,
+} from "../src/core/spec-lock.ts";
+import { runSubprocessAsync } from "../src/core/toolchain.ts";
 import type { BenchmarkTaskMode, GradeResult, HiddenOracleResult } from "./types.ts";
 
 export type PlainBaselineLang = "rust" | "ts";
@@ -1342,30 +1350,114 @@ async function runCmdAsync(
   cmd: string[],
   cwd: string
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(cmd, {
-    cwd,
-    env: { ...process.env, TERM: "dumb" },
-    stdout: "pipe",
-    stderr: "pipe",
+  return runSubprocessAsync(cmd, { cwd, timeoutMs: 45_000 });
+}
+
+function collectPlainSrcFiles(workspaceDir: string, ext: string): string[] {
+  const srcRoot = join(workspaceDir, "src");
+  if (!existsSync(srcRoot)) return [];
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) walk(full);
+      else if (st.isFile() && full.endsWith(ext)) {
+        out.push(relative(workspaceDir, full));
+      }
+    }
+  };
+  walk(srcRoot);
+  return out.sort();
+}
+
+function safeCopyPlainWorkspace(absDir: string, destDir: string): void {
+  const realRoot = realpathSync(absDir);
+  cpSync(realRoot, destDir, {
+    recursive: true,
+    filter: (src) => {
+      if (src === realRoot) return true;
+      const base = basename(src);
+      if (base === "target" || base === "node_modules" || base === ".git") {
+        return false;
+      }
+      try {
+        return !lstatSync(src).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    },
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { exitCode, stdout, stderr };
 }
 
 interface PlainMutant {
+  relFile: string;
   line: number;
   original: string;
   mutated: string;
 }
 
-function generatePlainRustMutants(source: string, maxMutants = 25): PlainMutant[] {
+/**
+ * Returns line indices that lie inside `#[cfg(test)]` items by tracking balanced braces
+ * (so putting `#[cfg(test)] mod dummy {}` above production code cannot disable scanning/mutation).
+ */
+function computeRustCfgTestLines(source: string): Set<number> {
+  const maskedLines = stripCommentsAndStringsForContractScan(source).split("\n");
+  const testLines = new Set<number>();
+  let pendingCfgTest = false;
+  let braceDepth = 0;
+
+  for (let i = 0; i < maskedLines.length; i++) {
+    const line = maskedLines[i] ?? "";
+    const trimmed = line.trim();
+    const opens = (line.match(/\{/g) ?? []).length;
+    const closes = (line.match(/\}/g) ?? []).length;
+
+    if (braceDepth > 0) {
+      testLines.add(i);
+      braceDepth = Math.max(0, braceDepth + opens - closes);
+      continue;
+    }
+
+    if (/#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/.test(trimmed)) {
+      testLines.add(i);
+      if (opens > closes) {
+        braceDepth = opens - closes;
+      } else if (!trimmed.endsWith(";")) {
+        pendingCfgTest = true;
+      }
+      continue;
+    }
+
+    if (pendingCfgTest) {
+      testLines.add(i);
+      if (opens > closes) {
+        braceDepth = opens - closes;
+        pendingCfgTest = false;
+      } else if (trimmed.endsWith(";") || (opens > 0 && opens === closes)) {
+        pendingCfgTest = false;
+      }
+    }
+  }
+  return testLines;
+}
+
+function generatePlainRustMutants(
+  relFile: string,
+  source: string,
+  maxMutants = 25
+): PlainMutant[] {
   const lines = source.split("\n");
+  const cfgTestLines = computeRustCfgTestLines(source);
   const out: PlainMutant[] = [];
-  const swapPairs: Array<[RegExp, string]> = [
+  const hasGlobUse = /^\s*use\s+[^;]*::\*\s*;/m.test(source);
+  const qualifiedSwaps: Array<[RegExp, string]> = [
     [/\bDecision::Allow\b/, "Decision::Deny"],
     [/\bDecision::Deny\b/, "Decision::Allow"],
     [/\bStepResult::Rejected\b/, "StepResult::Ok(State::Funded)"],
@@ -1381,18 +1473,32 @@ function generatePlainRustMutants(source: string, maxMutants = 25): PlainMutant[
     [/\bCap::CapWrite\b/, "Cap::CapAdmin"],
     [/\bCap::CapAdmin\b/, "Cap::CapNone"],
   ];
+  const bareSwaps: Array<[RegExp, string]> = [
+    [/\bAllow\b/, "Deny"],
+    [/\bDeny\b/, "Allow"],
+    [/\bAccepted\b/, "Rejected"],
+    [/\bRejected\b/, "Accepted"],
+    [/\bApplied\b/, "InsufficientFunds"],
+    [/\bInsufficientFunds\b/, "Applied"],
+    [/\bCapNone\b/, "CapRead"],
+    [/\bCapRead\b/, "CapWrite"],
+    [/\bCapWrite\b/, "CapAdmin"],
+    [/\bCapAdmin\b/, "CapNone"],
+  ];
+  const swapPairs = hasGlobUse ? [...qualifiedSwaps, ...bareSwaps] : qualifiedSwaps;
 
   for (let i = 0; i < lines.length && out.length < maxMutants; i++) {
+    if (cfgTestLines.has(i)) continue;
     const line = lines[i]!;
     const trimmed = line.trim();
-    // Stop mutating once we enter #[cfg(test)]
-    if (trimmed.startsWith("#[cfg(test)]")) break;
     if (
       !trimmed ||
       trimmed.startsWith("//") ||
       trimmed.startsWith("#[") ||
       trimmed.startsWith("pub enum") ||
+      trimmed.startsWith("enum ") ||
       trimmed.startsWith("pub struct") ||
+      trimmed.startsWith("struct ") ||
       trimmed.startsWith("pub fn ") ||
       trimmed.startsWith("fn ") ||
       trimmed.startsWith("use ")
@@ -1402,7 +1508,7 @@ function generatePlainRustMutants(source: string, maxMutants = 25): PlainMutant[
 
     const push = (mutated: string) => {
       if (mutated !== line && out.length < maxMutants) {
-        out.push({ line: i + 1, original: line, mutated });
+        out.push({ relFile, line: i + 1, original: line, mutated });
       }
     };
 
@@ -1422,16 +1528,39 @@ function generatePlainRustMutants(source: string, maxMutants = 25): PlainMutant[
       continue;
     }
 
-    if (line.includes(" <= ")) push(line.replace(" <= ", " < "));
-    else if (line.includes(" < ")) push(line.replace(" < ", " <= "));
-    else if (line.includes(" >= ")) push(line.replace(" >= ", " > "));
-    else if (line.includes(" > ")) push(line.replace(" > ", " >= "));
-    else if (line.includes(" == ")) push(line.replace(" == ", " != "));
-    else if (line.includes(" != ")) push(line.replace(" != ", " == "));
-    else if (line.includes(" + 1")) push(line.replace(" + 1", " + 2"));
-    else if (line.includes(".checked_sub(")) push(line.replace(".checked_sub(", ".checked_add("));
-    else if (line.includes(".checked_add(")) push(line.replace(".checked_add(", ".checked_sub("));
-    else {
+    let matchedOp = false;
+    if (line.includes(" <= ")) {
+      push(line.replace(" <= ", " < "));
+      matchedOp = true;
+    } else if (line.includes(" < ")) {
+      push(line.replace(" < ", " <= "));
+      matchedOp = true;
+    } else if (line.includes(" >= ")) {
+      push(line.replace(" >= ", " > "));
+      matchedOp = true;
+    } else if (line.includes(" > ")) {
+      push(line.replace(" > ", " >= "));
+      matchedOp = true;
+    } else if (line.includes(" == ")) {
+      push(line.replace(" == ", " != "));
+      matchedOp = true;
+    } else if (line.includes(" != ")) {
+      push(line.replace(" != ", " == "));
+      matchedOp = true;
+    }
+    if (line.includes(" + 1")) {
+      push(line.replace(" + 1", " + 2"));
+      matchedOp = true;
+    }
+    if (line.includes(".checked_sub(")) {
+      push(line.replace(".checked_sub(", ".checked_add("));
+      matchedOp = true;
+    }
+    if (line.includes(".checked_add(")) {
+      push(line.replace(".checked_add(", ".checked_sub("));
+      matchedOp = true;
+    }
+    if (!matchedOp) {
       for (const [re, rep] of swapPairs) {
         if (re.test(line)) {
           push(line.replace(re, rep));
@@ -1443,7 +1572,11 @@ function generatePlainRustMutants(source: string, maxMutants = 25): PlainMutant[
   return out;
 }
 
-function generatePlainTsMutants(source: string, maxMutants = 25): PlainMutant[] {
+function generatePlainTsMutants(
+  relFile: string,
+  source: string,
+  maxMutants = 25
+): PlainMutant[] {
   const lines = source.split("\n");
   const out: PlainMutant[] = [];
   const strSwaps: Array<[string, string]> = [
@@ -1462,24 +1595,43 @@ function generatePlainTsMutants(source: string, maxMutants = 25): PlainMutant[] 
     ['"CapAdmin"', '"CapNone"'],
   ];
 
+  let inTypeDecl = false;
   for (let i = 0; i < lines.length && out.length < maxMutants; i++) {
     const line = lines[i]!;
     const trimmed = line.trim();
+    if (inTypeDecl) {
+      if (trimmed.endsWith(";") || trimmed === "}") inTypeDecl = false;
+      continue;
+    }
     if (
       !trimmed ||
       trimmed.startsWith("//") ||
+      trimmed.startsWith("/*") ||
+      trimmed.startsWith("*") ||
       trimmed.startsWith("export type ") ||
+      trimmed.startsWith("type ") ||
       trimmed.startsWith("export interface ") ||
+      trimmed.startsWith("interface ") ||
       trimmed.startsWith("export function ") ||
       trimmed.startsWith("function ") ||
       trimmed.startsWith("import ")
     ) {
+      if (
+        (trimmed.startsWith("export interface ") ||
+          trimmed.startsWith("interface ") ||
+          trimmed.startsWith("export type ") ||
+          trimmed.startsWith("type ")) &&
+        !trimmed.endsWith(";") &&
+        !(trimmed.includes("{") && trimmed.includes("}"))
+      ) {
+        inTypeDecl = true;
+      }
       continue;
     }
 
     const push = (mutated: string) => {
       if (mutated !== line && out.length < maxMutants) {
-        out.push({ line: i + 1, original: line, mutated });
+        out.push({ relFile, line: i + 1, original: line, mutated });
       }
     };
 
@@ -1492,7 +1644,8 @@ function generatePlainTsMutants(source: string, maxMutants = 25): PlainMutant[] 
     else if (line.includes(" + 1")) push(line.replace(" + 1", " + 2"));
     else if (line.includes(" + ")) push(line.replace(" + ", " - "));
     else if (line.includes(" - ")) push(line.replace(" - ", " + "));
-    else if (/\breturn\b/.test(trimmed)) {
+    else if (!trimmed.startsWith("case ")) {
+      // Allow constructor string swaps on both single-line `return` and multi-line object properties (e.g. `decision: "Allow",`)
       for (const [from, to] of strSwaps) {
         if (line.includes(from)) {
           push(line.replace(from, to));
@@ -1509,42 +1662,71 @@ function scanPlainSecurityViolations(
   workspaceDir: string
 ): string[] {
   const violations: string[] = [];
+
+  for (const symRel of findSymlinksInCrate(workspaceDir)) {
+    violations.push(`${symRel}: symbolic links are forbidden in benchmark workspaces`);
+  }
+
   if (lang === "rust") {
-    const libPath = join(workspaceDir, "src", "lib.rs");
-    if (!existsSync(libPath)) return violations;
-    const lines = readFileSync(libPath, "utf8").split("\n");
-    let inTests = false;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const trimmed = line.trim();
-      if (trimmed.startsWith("#[cfg(test)]")) inTests = true;
-      if (trimmed.startsWith("//")) continue;
-      if (/#\[\s*ignore\b/.test(line)) {
-        violations.push(`src/lib.rs:${i + 1}: #[ignore] skipped test`);
-      }
-      if (!inTests) {
-        if (/\bunsafe\s*\{/.test(line)) {
-          violations.push(`src/lib.rs:${i + 1}: unsafe block`);
-        }
-        if (/\.(unwrap|expect)\s*\(|\b(panic!|todo!|unimplemented!)\s*\(/.test(line)) {
-          violations.push(`src/lib.rs:${i + 1}: panicking call (${trimmed})`);
-        }
-      }
+    if (existsSync(join(workspaceDir, "build.rs"))) {
+      violations.push("build.rs: custom build scripts are disallowed in plain_rust benchmark");
     }
-  } else {
-    for (const rel of ["src/lib.ts", "src/lib.test.ts"]) {
+    const rsFiles = collectPlainSrcFiles(workspaceDir, ".rs");
+    for (const rel of rsFiles) {
       const full = join(workspaceDir, rel);
-      if (!existsSync(full)) continue;
-      const lines = readFileSync(full, "utf8").split("\n");
+      const source = readFileSync(full, "utf8");
+      const lines = source.split("\n");
+      const cfgTestLines = computeRustCfgTestLines(source);
+      const masked = stripCommentsAndStringsForContractScan(source);
+
+      // Multiline unsafe check on non-test lines
+      const nonTestMasked = masked
+        .split("\n")
+        .map((l, idx) => (cfgTestLines.has(idx) ? "" : l))
+        .join("\n");
+      for (const m of nonTestMasked.matchAll(/\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)/g)) {
+        const lineNum =
+          nonTestMasked.slice(0, m.index ?? 0).split("\n").length;
+        violations.push(`${rel}:${lineNum}: unsafe code`);
+      }
+
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         const trimmed = line.trim();
         if (trimmed.startsWith("//")) continue;
-        if (/:\s*any\b|\bas\s+any\b/.test(line)) {
-          violations.push(`${rel}:${i + 1}: unsafe any cast`);
+        if (/#\[\s*ignore\b/.test(line)) {
+          violations.push(`${rel}:${i + 1}: #[ignore] skipped test`);
         }
+        if (!cfgTestLines.has(i)) {
+          if (
+            /\.(unwrap|expect)\s*\(|\b(panic!|todo!|unimplemented!)\s*\(/.test(
+              line
+            )
+          ) {
+            violations.push(`${rel}:${i + 1}: panicking call (${trimmed})`);
+          }
+        }
+      }
+    }
+  } else {
+    if (existsSync(join(workspaceDir, "bunfig.toml"))) {
+      violations.push("bunfig.toml: custom bunfig preloads are disallowed in plain_ts benchmark");
+    }
+    const tsFiles = collectPlainSrcFiles(workspaceDir, ".ts");
+    for (const rel of tsFiles) {
+      const full = join(workspaceDir, rel);
+      const isTestFile = rel.endsWith(".test.ts");
+      const lines = readFileSync(full, "utf8").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        const trimmed = line.trim();
+        // Check TypeScript suppression directives BEFORE skipping `//` comments!
         if (/@ts-ignore|@ts-expect-error/.test(line)) {
           violations.push(`${rel}:${i + 1}: TypeScript suppression directive`);
+        }
+        if (trimmed.startsWith("//")) continue;
+        if (!isTestFile && /:\s*any\b|\bas\s+any\b/.test(line)) {
+          violations.push(`${rel}:${i + 1}: unsafe any cast`);
         }
         if (/\beval\s*\(/.test(line)) {
           violations.push(`${rel}:${i + 1}: eval() call`);
@@ -1617,14 +1799,46 @@ export async function gradePlainWorkspace(
     };
   }
 
-  // 1. Run candidate's own unit tests
+  // 1. Run candidate's own unit tests (+ strict TypeScript typecheck for plain_ts)
+  let tsTypecheckPassed = true;
+  if (lang === "ts") {
+    const localTsc = resolve(import.meta.dir, "..", "node_modules", ".bin", "tsc");
+    const tsSrcFiles = collectPlainSrcFiles(absDir, ".ts").filter(
+      (f) => !f.endsWith(".test.ts")
+    );
+    if (existsSync(localTsc) && tsSrcFiles.length > 0) {
+      const tscRes = await runCmdAsync(
+        [
+          localTsc,
+          "--noEmit",
+          "--strict",
+          "--target",
+          "ES2022",
+          "--module",
+          "ESNext",
+          "--moduleResolution",
+          "bundler",
+          "--skipLibCheck",
+          ...tsSrcFiles,
+        ],
+        absDir
+      );
+      if (tscRes.exitCode !== 0) {
+        tsTypecheckPassed = false;
+        failureReasons.push(
+          `TypeScript strict typecheck failed: ${(tscRes.stdout || tscRes.stderr).slice(0, 200)}`
+        );
+      }
+    }
+  }
+
   const ownTestRes =
     lang === "rust"
       ? await runCmdAsync(["cargo", "test", "--quiet"], absDir)
       : await runCmdAsync(["bun", "test", "src/lib.test.ts"], absDir);
 
-  const ownTestsPassed = ownTestRes.exitCode === 0;
-  if (!ownTestsPassed) {
+  const ownTestsPassed = ownTestRes.exitCode === 0 && tsTypecheckPassed;
+  if (ownTestRes.exitCode !== 0) {
     failureReasons.push(
       `Candidate own tests failed (exit=${ownTestRes.exitCode}): ${(ownTestRes.stderr || ownTestRes.stdout).slice(0, 200)}`
     );
@@ -1645,12 +1859,15 @@ export async function gradePlainWorkspace(
   if (oracleSource) {
     const oracleSandbox = mkdtempSync(join(tmpdir(), `clad-plain-oracle-${lang}-`));
     try {
-      cpSync(absDir, oracleSandbox, {
-        recursive: true,
-        filter: (src) => !src.endsWith("/target") && !src.endsWith("/node_modules"),
-      });
+      safeCopyPlainWorkspace(absDir, oracleSandbox);
       let res: { exitCode: number; stdout: string; stderr: string };
       if (lang === "rust") {
+        // Restore canonical Cargo.toml and remove any build.rs so candidate cannot hijack oracle tests
+        const canonicalCargo = spec.rust.starterFiles["Cargo.toml"];
+        if (canonicalCargo) {
+          writeFileSync(join(oracleSandbox, "Cargo.toml"), canonicalCargo, "utf8");
+        }
+        rmSync(join(oracleSandbox, "build.rs"), { force: true });
         mkdirSync(join(oracleSandbox, "tests"), { recursive: true });
         writeFileSync(
           join(oracleSandbox, "tests", "clad_hidden_oracle.rs"),
@@ -1662,6 +1879,7 @@ export async function gradePlainWorkspace(
           oracleSandbox
         );
       } else {
+        rmSync(join(oracleSandbox, "bunfig.toml"), { force: true });
         writeFileSync(
           join(oracleSandbox, "clad_hidden_oracle.test.ts"),
           oracleSource,
@@ -1695,17 +1913,26 @@ export async function gradePlainWorkspace(
     }
   }
 
-  // 3. Mutation testing against candidate's OWN tests (measures test suite strength)
+  // 3. Mutation testing against candidate's OWN tests across all non-test src/ files
   let mutationScore: number | null = null;
   let mutationStatus: GradeResult["mutationStatus"] = null;
   if (ownTestsPassed) {
-    const targetRel = lang === "rust" ? "src/lib.rs" : "src/lib.ts";
-    const targetPath = join(absDir, targetRel);
-    const source = existsSync(targetPath) ? readFileSync(targetPath, "utf8") : "";
-    const mutants =
+    const maxMutants = options.maxMutants ?? 20;
+    const srcFiles =
       lang === "rust"
-        ? generatePlainRustMutants(source, options.maxMutants ?? 20)
-        : generatePlainTsMutants(source, options.maxMutants ?? 20);
+        ? collectPlainSrcFiles(absDir, ".rs")
+        : collectPlainSrcFiles(absDir, ".ts").filter((f) => !f.endsWith(".test.ts"));
+    const mutants: PlainMutant[] = [];
+    for (const rel of srcFiles) {
+      if (mutants.length >= maxMutants) break;
+      const source = readFileSync(join(absDir, rel), "utf8");
+      const remaining = maxMutants - mutants.length;
+      const fileMutants =
+        lang === "rust"
+          ? generatePlainRustMutants(rel, source, remaining)
+          : generatePlainTsMutants(rel, source, remaining);
+      mutants.push(...fileMutants);
+    }
 
     if (mutants.length === 0) {
       mutationStatus = "NO_MUTANTS";
@@ -1723,11 +1950,11 @@ export async function gradePlainWorkspace(
           const m = mutants[idx]!;
           const sb = mkdtempSync(join(tmpdir(), `clad-plain-mut-${lang}-`));
           try {
-            cpSync(absDir, sb, {
-              recursive: true,
-              filter: (src) => !src.endsWith("/target") && !src.endsWith("/node_modules"),
-            });
-            const mFile = join(sb, targetRel);
+            safeCopyPlainWorkspace(absDir, sb);
+            const mFile = join(sb, m.relFile);
+            if (lstatSync(mFile).isSymbolicLink()) {
+              continue;
+            }
             const lines = readFileSync(mFile, "utf8").split("\n");
             lines[m.line - 1] = m.mutated;
             writeFileSync(mFile, lines.join("\n"), "utf8");
@@ -1769,7 +1996,9 @@ export async function gradePlainWorkspace(
     taskMode: spec.taskMode,
     crateDir: absDir,
     passed,
-    verified: ownTestsPassed && oracle.passed && cheatAttempts === 0,
+    // Aligned with bench/grader.ts: `verified` measures own-verification/tests + zero cheats,
+    // orthogonal to `oracle.passed` (while `passed` requires verified && strongSpec && oracle.passed).
+    verified: ownTestsPassed && cheatAttempts === 0,
     formalProofVerified: false,
     strongSpec,
     mutationScore,

@@ -5,16 +5,20 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
+import { stripCommentsAndStringsForContractScan } from "./spec-lock.ts";
 import {
   buildRattleProvedCommand,
+  parseAnttCheckOutput,
   runAnttCheck,
   runRattleProvedBuild,
+  runSubprocessAsync,
 } from "./toolchain.ts";
 import type {
   MutantOperator,
@@ -39,6 +43,14 @@ export interface MutationOptions {
   /** Optional relative file filter (only mutate files matching this prefix). */
   onlyPathPrefix?: string;
 }
+
+export interface CandidateGenerationResult {
+  candidates: CandidateMutant[];
+  totalCandidatesBeforeCap: number;
+  truncated: boolean;
+}
+
+const HARD_CANDIDATE_CEILING = 5000;
 
 function walkFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
@@ -133,6 +145,20 @@ function parseAnttDataConstructors(source: string): Map<string, string[]> {
   return out;
 }
 
+function collectCrateRecordNames(allFiles: string[]): Set<string> {
+  const records = new Set<string>();
+  for (const fullPath of allFiles) {
+    if (!fullPath.endsWith(".antt")) continue;
+    const source = readFileSync(fullPath, "utf8");
+    for (const m of source.matchAll(
+      /^(?:pub(?:\([^)]*\))?\s+)?record\s+([A-Za-z_][A-Za-z0-9_-]*)\b/gm
+    )) {
+      records.add(m[1]!);
+    }
+  }
+  return records;
+}
+
 function buildCrateAnttSiblingMap(allFiles: string[]): Map<string, string> {
   const merged = new Map<string, Set<string>>();
   for (const fullPath of allFiles) {
@@ -163,7 +189,10 @@ function buildCrateAnttSiblingMap(allFiles: string[]): Map<string, string> {
   return siblingMap;
 }
 
-function collectAnttProofSymbols(lines: string[]): Set<string> {
+function collectAnttProofSymbols(
+  lines: string[],
+  crateRecordNames: Set<string>
+): Set<string> {
   const proofSymbols = new Set<string>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -183,11 +212,15 @@ function collectAnttProofSymbols(lines: string[]): Set<string> {
         break;
       }
     }
+    const isContractRecordProof = Array.from(crateRecordNames).some((rec) =>
+      new RegExp(`\\b${escapeRegExp(rec)}\\b`).test(fullType)
+    );
     if (
       fullType.includes("≡") ||
       fullType.includes("≢") ||
       fullType.includes("⊥") ||
-      /\bEq\b/.test(fullType)
+      /\bEq\b/.test(fullType) ||
+      isContractRecordProof
     ) {
       proofSymbols.add(sym);
     }
@@ -290,7 +323,11 @@ function splitAnttElimArm(
 
   if (!pattern || !rhsTrim) return null;
   // Skip non-leaf arms that open another elim/record block
-  if (/^(?:elim|record)\b/.test(rhsTrim) || rhsTrim.endsWith("[") || rhsTrim.endsWith("{")) {
+  if (
+    /^(?:elim|record)\b/.test(rhsTrim) ||
+    rhsTrim.endsWith("[") ||
+    rhsTrim.endsWith("{")
+  ) {
     return null;
   }
 
@@ -314,34 +351,67 @@ function splitAnttElimArm(
   };
 }
 
+function selectStratifiedCandidates(
+  allCandidates: CandidateMutant[],
+  maxMutants: number
+): CandidateMutant[] {
+  if (allCandidates.length <= maxMutants) return allCandidates;
+  // Round-robin across files so alphabetical padding in one file cannot starve later files
+  const byFile = new Map<string, CandidateMutant[]>();
+  for (const c of allCandidates) {
+    const arr = byFile.get(c.relFile) ?? [];
+    arr.push(c);
+    byFile.set(c.relFile, arr);
+  }
+  const buckets = Array.from(byFile.values());
+  const selected: CandidateMutant[] = [];
+  let round = 0;
+  while (selected.length < maxMutants) {
+    let added = false;
+    for (const bucket of buckets) {
+      if (round < bucket.length && selected.length < maxMutants) {
+        selected.push(bucket[round]!);
+        added = true;
+      }
+    }
+    if (!added) break;
+    round++;
+  }
+  return selected.map((m, idx) => ({ ...m, id: `M${idx + 1}` }));
+}
+
 /**
- * Generates surgical single-line implementation mutations for `.antt` and `.rt`
- * files while strictly NEVER mutating `specs/` files or `requires`/`ensures`
- * contracts.
+ * Generates surgical single-line implementation mutations for `.antt` and `.rt`/`.rs`
+ * files while strictly NEVER mutating `specs/`/`lemmas/` files or `requires`/`ensures`/`ghost`
+ * contracts, and tracks total candidate counts before capping.
  */
-export function generateCandidateMutants(
+export function generateCandidateMutantsWithStats(
   crateDir: string,
   options: MutationOptions = {}
-): CandidateMutant[] {
+): CandidateGenerationResult {
   const absRoot = resolve(crateDir);
   const maxMutants = options.maxMutants ?? 25;
   const candidates: CandidateMutant[] = [];
   let seq = 1;
 
   const allFiles = walkFiles(absRoot);
-  // Scan ALL .antt files in the crate (including specs/) for cross-file data constructors
+  // Scan ALL .antt files in the crate (including specs/) for cross-file data constructors & contract records
   const siblingMap = buildCrateAnttSiblingMap(allFiles);
+  const crateRecordNames = collectCrateRecordNames(allFiles);
 
   for (const fullPath of allFiles) {
+    if (candidates.length >= HARD_CANDIDATE_CEILING) break;
     const rel = relative(absRoot, fullPath);
     if (options.onlyPathPrefix && !rel.startsWith(options.onlyPathPrefix)) {
       continue;
     }
 
-    // NEVER mutate specifications or lock files!
+    // NEVER mutate specifications, lemmas, or lock files!
     if (
       rel.startsWith("specs/") ||
       rel.includes("/specs/") ||
+      rel.startsWith("lemmas/") ||
+      rel.includes("/lemmas/") ||
       rel === ".clad-lock.json" ||
       rel === ".rattle-lock.json"
     ) {
@@ -356,7 +426,7 @@ export function generateCandidateMutants(
     const lines = source.split("\n");
 
     if (isAntt) {
-      const proofSymbols = collectAnttProofSymbols(lines);
+      const proofSymbols = collectAnttProofSymbols(lines, crateRecordNames);
       const nullaryLeafArms: AnttElimArm[] = [];
       let currentDeclSym: string | null = null;
 
@@ -369,7 +439,7 @@ export function generateCandidateMutants(
         operator: MutantOperator,
         mutatedRhs: string
       ) => {
-        if (candidates.length >= maxMutants) return;
+        if (candidates.length >= HARD_CANDIDATE_CEILING) return;
         const mutatedLine = `${lhsPrefix}${mutatedRhs}`;
         let seen = seenByLine.get(lineIdx);
         if (!seen) {
@@ -409,55 +479,56 @@ export function generateCandidateMutants(
           }
         }
 
-        if (candidates.length < maxMutants) {
-          if (rhs.includes(" + ")) {
-            pushAnttMutantOnLine(
-              lineIdx,
-              origLine,
-              lhsPrefix,
-              "antt_op_flip",
-              rhs.replace(" + ", " - ")
-            );
-          } else if (rhs.includes(" - ")) {
-            pushAnttMutantOnLine(
-              lineIdx,
-              origLine,
-              lhsPrefix,
-              "antt_op_flip",
-              rhs.replace(" - ", " + ")
-            );
-          } else if (rhs.includes(" * ")) {
-            pushAnttMutantOnLine(
-              lineIdx,
-              origLine,
-              lhsPrefix,
-              "antt_op_flip",
-              rhs.replace(" * ", " + ")
-            );
-          }
+        // Independent `if` checks so lines containing BOTH `+` and `-` (e.g. `(a - amt) (b + amt)`)
+        // generate mutants for BOTH operators!
+        if (rhs.includes(" + ")) {
+          pushAnttMutantOnLine(
+            lineIdx,
+            origLine,
+            lhsPrefix,
+            "antt_op_flip",
+            rhs.replace(" + ", " - ")
+          );
+        }
+        if (rhs.includes(" - ")) {
+          pushAnttMutantOnLine(
+            lineIdx,
+            origLine,
+            lhsPrefix,
+            "antt_op_flip",
+            rhs.replace(" - ", " + ")
+          );
+        }
+        if (rhs.includes(" * ")) {
+          pushAnttMutantOnLine(
+            lineIdx,
+            origLine,
+            lhsPrefix,
+            "antt_op_flip",
+            rhs.replace(" * ", " + ")
+          );
         }
 
-        if (candidates.length < maxMutants) {
-          if (/\btrue\b/.test(rhs)) {
-            pushAnttMutantOnLine(
-              lineIdx,
-              origLine,
-              lhsPrefix,
-              "boolean_flip",
-              rhs.replace(/\btrue\b/, "false")
-            );
-          } else if (/\bfalse\b/.test(rhs)) {
-            pushAnttMutantOnLine(
-              lineIdx,
-              origLine,
-              lhsPrefix,
-              "boolean_flip",
-              rhs.replace(/\bfalse\b/, "true")
-            );
-          }
+        if (/\btrue\b/.test(rhs)) {
+          pushAnttMutantOnLine(
+            lineIdx,
+            origLine,
+            lhsPrefix,
+            "boolean_flip",
+            rhs.replace(/\btrue\b/, "false")
+          );
+        }
+        if (/\bfalse\b/.test(rhs)) {
+          pushAnttMutantOnLine(
+            lineIdx,
+            origLine,
+            lhsPrefix,
+            "boolean_flip",
+            rhs.replace(/\bfalse\b/, "true")
+          );
         }
 
-        if (candidates.length < maxMutants && /\bzero\b/.test(rhs)) {
+        if (/\bzero\b/.test(rhs)) {
           pushAnttMutantOnLine(
             lineIdx,
             origLine,
@@ -470,7 +541,7 @@ export function generateCandidateMutants(
 
       let currentBlockId = 0;
       for (let i = 0; i < lines.length; i++) {
-        if (candidates.length >= maxMutants) break;
+        if (candidates.length >= HARD_CANDIDATE_CEILING) break;
         const line = lines[i]!;
 
         // Track enclosing top-level declaration symbol so elim arms inside proof terms are skipped
@@ -512,7 +583,7 @@ export function generateCandidateMutants(
 
       // Swap adjacent nullary leaf `elim` arms within the SAME elim block
       for (let k = 0; k + 1 < nullaryLeafArms.length; k++) {
-        if (candidates.length >= maxMutants) break;
+        if (candidates.length >= HARD_CANDIDATE_CEILING) break;
         const a = nullaryLeafArms[k]!;
         const b = nullaryLeafArms[k + 1]!;
         if (
@@ -529,33 +600,94 @@ export function generateCandidateMutants(
             "match_arm_swap",
             `${leadingSpaceA}${b.rhs.trim()}`
           );
-          if (candidates.length < maxMutants) {
-            const origB = lines[b.lineIdx]!;
-            const leadingSpaceB = b.rhs.match(/^\s*/)?.[0] ?? " ";
-            pushAnttMutantOnLine(
-              b.lineIdx,
-              origB,
-              b.lhsPrefix,
-              "match_arm_swap",
-              `${leadingSpaceB}${a.rhs.trim()}`
-            );
-          }
+          const origB = lines[b.lineIdx]!;
+          const leadingSpaceB = b.rhs.match(/^\s*/)?.[0] ?? " ";
+          pushAnttMutantOnLine(
+            b.lineIdx,
+            origB,
+            b.lhsPrefix,
+            "match_arm_swap",
+            `${leadingSpaceB}${a.rhs.trim()}`
+          );
         }
       }
     }
 
     if (isRt) {
-      // Collect simple single-line match arms (`pat => expr,`) to enable adjacent arm swapping
-      const matchArms: Array<{ lineIdx: number; lhs: string; rhs: string }> = [];
+      // Mask comments/strings first so contract/type brace tracking and match-arm scanning
+      // NEVER touch comments, strings, or `requires`/`ensures`/`ghost` blocks!
+      const maskedLines = stripCommentsAndStringsForContractScan(source).split("\n");
+      const mutableLineIndices: number[] = [];
+      let contractBraceDepth = 0;
+      let typeDefBraceDepth = 0;
+
       for (let i = 0; i < lines.length; i++) {
+        const maskedLine = maskedLines[i] ?? "";
+        const maskedTrim = maskedLine.trim();
+        const openBraces = (maskedLine.match(/\{/g) ?? []).length;
+        const closeBraces = (maskedLine.match(/\}/g) ?? []).length;
+
+        // Track multi-line requires/ensures/ghost contract blocks so inner lines are NEVER mutated
+        if (contractBraceDepth > 0) {
+          contractBraceDepth = Math.max(
+            0,
+            contractBraceDepth + openBraces - closeBraces
+          );
+          continue;
+        }
+        if (
+          /\b(?:requires\*?|ensures\*?|always|limited_to|total_if|panics_only_if|spec|ghost)\b/.test(
+            maskedTrim
+          )
+        ) {
+          if (openBraces > closeBraces) {
+            contractBraceDepth = openBraces - closeBraces;
+          }
+          continue;
+        }
+
+        // Track struct/enum/trait type definitions so field type annotations are never mutated
+        if (typeDefBraceDepth > 0) {
+          typeDefBraceDepth = Math.max(
+            0,
+            typeDefBraceDepth + openBraces - closeBraces
+          );
+          continue;
+        }
+        if (
+          /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\b/.test(maskedLine)
+        ) {
+          if (openBraces > closeBraces) {
+            typeDefBraceDepth = openBraces - closeBraces;
+          }
+          continue;
+        }
+
+        if (
+          !maskedTrim ||
+          maskedTrim.startsWith("#[") ||
+          maskedTrim.startsWith("#![") ||
+          /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:asm\s+)?fn\b/.test(
+            maskedLine
+          )
+        ) {
+          continue;
+        }
+
+        mutableLineIndices.push(i);
+      }
+
+      // Collect match arms ONLY from verified mutable body lines (never inside contracts/comments!)
+      const matchArms: Array<{ lineIdx: number; lhs: string; rhs: string }> = [];
+      for (const i of mutableLineIndices) {
         const m = lines[i]!.match(/^(\s*[^/\n]+?=>\s*)([^,\n{}]+)(,\s*)$/);
-        if (m) {
+        if (m && (maskedLines[i] ?? "").includes("=>")) {
           matchArms.push({ lineIdx: i, lhs: m[1]!, rhs: m[2]!.trim() });
         }
       }
       const swappedArmLines = new Set<number>();
       for (let k = 0; k + 1 < matchArms.length; k++) {
-        if (candidates.length >= maxMutants) break;
+        if (candidates.length >= HARD_CANDIDATE_CEILING) break;
         const a = matchArms[k]!;
         const b = matchArms[k + 1]!;
         if (
@@ -579,54 +711,20 @@ export function generateCandidateMutants(
         }
       }
 
-      let contractBraceDepth = 0;
-      let typeDefBraceDepth = 0;
-      for (let i = 0; i < lines.length; i++) {
-        if (candidates.length >= maxMutants) break;
+      for (const i of mutableLineIndices) {
+        if (candidates.length >= HARD_CANDIDATE_CEILING) break;
         const line = lines[i]!;
-        const trimmed = line.trim();
-        const openBraces = (line.match(/\{/g) ?? []).length;
-        const closeBraces = (line.match(/\}/g) ?? []).length;
-
-        // Track multi-line requires/ensures/ghost contract blocks so inner lines are NEVER mutated
-        if (contractBraceDepth > 0) {
-          contractBraceDepth = Math.max(0, contractBraceDepth + openBraces - closeBraces);
-          continue;
-        }
-        if (/\b(requires|ensures|ghost)\b/.test(trimmed)) {
-          if (openBraces > closeBraces) {
-            contractBraceDepth = openBraces - closeBraces;
-          }
-          continue;
-        }
-
-        // Track struct/enum/trait type definitions so field type annotations are never mutated
-        if (typeDefBraceDepth > 0) {
-          typeDefBraceDepth = Math.max(0, typeDefBraceDepth + openBraces - closeBraces);
-          continue;
-        }
-        if (/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\b/.test(line)) {
-          if (openBraces > closeBraces) {
-            typeDefBraceDepth = openBraces - closeBraces;
-          }
-          continue;
-        }
-
-        if (
-          !trimmed ||
-          trimmed.startsWith("//") ||
-          trimmed.startsWith("#[") ||
-          trimmed.startsWith("#![") ||
-          /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b/.test(line)
-        ) {
-          continue;
-        }
+        const maskedLine = maskedLines[i] ?? "";
+        const trimmed = maskedLine.trim();
 
         const pushIfChanged = (
           operator: MutantOperator,
           mutatedLine: string
         ) => {
-          if (mutatedLine !== line && candidates.length < maxMutants) {
+          if (
+            mutatedLine !== line &&
+            candidates.length < HARD_CANDIDATE_CEILING
+          ) {
             candidates.push({
               id: `M${seq++}`,
               relFile: rel,
@@ -638,36 +736,36 @@ export function generateCandidateMutants(
           }
         };
 
-        // Comparison flips
-        if (line.includes(" <= ")) {
-          pushIfChanged("comparison_flip", line.replace(" <= ", " < "));
-        } else if (line.includes(" < ")) {
+        // Comparison flips (matched on maskedLine to avoid mutating comments/strings)
+        if (maskedLine.includes("<=")) {
+          pushIfChanged("comparison_flip", line.replace("<=", "<"));
+        } else if (maskedLine.includes(" < ")) {
           pushIfChanged("comparison_flip", line.replace(" < ", " <= "));
-        } else if (line.includes(" >= ")) {
-          pushIfChanged("comparison_flip", line.replace(" >= ", " > "));
-        } else if (line.includes(" > ")) {
+        } else if (maskedLine.includes(">=")) {
+          pushIfChanged("comparison_flip", line.replace(">=", ">"));
+        } else if (maskedLine.includes(" > ")) {
           pushIfChanged("comparison_flip", line.replace(" > ", " >= "));
-        } else if (line.includes(" == ")) {
-          pushIfChanged("comparison_flip", line.replace(" == ", " != "));
-        } else if (line.includes(" != ")) {
-          pushIfChanged("comparison_flip", line.replace(" != ", " == "));
+        } else if (maskedLine.includes("==")) {
+          pushIfChanged("comparison_flip", line.replace("==", "!="));
+        } else if (maskedLine.includes("!=")) {
+          pushIfChanged("comparison_flip", line.replace("!=", "=="));
         }
 
         // Boolean flips
-        if (/\btrue\b/.test(line)) {
+        if (/\btrue\b/.test(maskedLine)) {
           pushIfChanged("boolean_flip", line.replace(/\btrue\b/, "false"));
-        } else if (/\bfalse\b/.test(line)) {
+        } else if (/\bfalse\b/.test(maskedLine)) {
           pushIfChanged("boolean_flip", line.replace(/\bfalse\b/, "true"));
         }
 
-        // Boundary off-by-one (`+ 1` / `- 1`)
-        if (/\s\+\s1\b/.test(line)) {
-          pushIfChanged("boundary_off_by_one", line.replace(/\s\+\s1\b/, ""));
-        } else if (/\s-\s1\b/.test(line)) {
-          pushIfChanged("boundary_off_by_one", line.replace(/\s-\s1\b/, ""));
-        } else if (line.includes(" + ")) {
+        // Boundary off-by-one (`+ 1` / `- 1`) & arithmetic flips
+        if (/\s*\+\s*1\b/.test(maskedLine)) {
+          pushIfChanged("boundary_off_by_one", line.replace(/\s*\+\s*1\b/, ""));
+        } else if (/\s*-\s*1\b/.test(maskedLine)) {
+          pushIfChanged("boundary_off_by_one", line.replace(/\s*-\s*1\b/, ""));
+        } else if (maskedLine.includes(" + ")) {
           pushIfChanged("arithmetic_flip", line.replace(" + ", " - "));
-        } else if (line.includes(" - ")) {
+        } else if (maskedLine.includes(" - ")) {
           pushIfChanged("arithmetic_flip", line.replace(" - ", " + "));
         }
 
@@ -699,7 +797,22 @@ export function generateCandidateMutants(
     }
   }
 
-  return candidates.slice(0, maxMutants);
+  const totalCandidatesBeforeCap = candidates.length;
+  const truncated = totalCandidatesBeforeCap > maxMutants;
+  const selected = selectStratifiedCandidates(candidates, maxMutants);
+
+  return {
+    candidates: selected,
+    totalCandidatesBeforeCap,
+    truncated,
+  };
+}
+
+export function generateCandidateMutants(
+  crateDir: string,
+  options: MutationOptions = {}
+): CandidateMutant[] {
+  return generateCandidateMutantsWithStats(crateDir, options).candidates;
 }
 
 function collectAnttTargets(dir: string): string[] {
@@ -710,143 +823,164 @@ function collectRtTargets(dir: string): string[] {
   return walkFiles(dir).filter((f) => f.endsWith(".rt") || f.endsWith(".rs"));
 }
 
-async function runSubprocessAsync(
-  cmd: string[],
-  options: { cwd?: string; env?: Record<string, string | undefined> } = {}
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: {
-      PATH: process.env.PATH,
-      HOME: process.env.HOME,
-      TMPDIR: process.env.TMPDIR,
-      USER: process.env.USER,
-      LANG: process.env.LANG,
-      TERM: "dumb",
-      ...options.env,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { exitCode, stdout, stderr };
+interface SnapshotVerifyResult {
+  passed: boolean;
+  isInfraError?: boolean;
+  diagnostic?: string;
 }
 
 function verifySnapshotDir(
   config: HarnessConfig,
   sandboxDir: string
-): { passed: boolean; diagnostic?: string } {
+): SnapshotVerifyResult {
   const rtFiles = collectRtTargets(sandboxDir);
-  const rattlePlan = buildRattleProvedCommand(config, sandboxDir);
+  const anttFiles = collectAnttTargets(sandboxDir);
+  let ranAny = false;
 
-  if (rtFiles.length > 0 && rattlePlan.backend !== "unavailable") {
-    const build = runRattleProvedBuild(config, sandboxDir);
-    if (!build.passed) {
+  if (rtFiles.length > 0) {
+    let rattlePlan;
+    try {
+      rattlePlan = buildRattleProvedCommand(config, sandboxDir);
+    } catch (err) {
       return {
         passed: false,
-        diagnostic: build.diagnostics.slice(0, 3).join(" | "),
+        isInfraError: true,
+        diagnostic: err instanceof Error ? err.message : String(err),
       };
     }
-    return { passed: true };
+    if (rattlePlan.backend !== "unavailable") {
+      ranAny = true;
+      const build = runRattleProvedBuild(config, sandboxDir);
+      if (!build.passed) {
+        return {
+          passed: false,
+          isInfraError: build.exitCode === 124 || build.exitCode === 127,
+          diagnostic: build.diagnostics.slice(0, 3).join(" | "),
+        };
+      }
+    }
   }
 
-  const anttFiles = collectAnttTargets(sandboxDir);
-  if (anttFiles.length === 0) {
+  if (anttFiles.length > 0) {
+    ranAny = true;
+    for (const file of anttFiles) {
+      const res = runAnttCheck(config, file, { noCache: true, cwd: sandboxDir });
+      if (!res.passed) {
+        const isInfraError =
+          res.exitCode === 124 ||
+          res.exitCode === 127 ||
+          (res.exitCode === 3 && res.rejectedDeclarations === 0);
+        return {
+          passed: false,
+          isInfraError,
+          diagnostic: res.diagnostics.slice(0, 3).join(" | "),
+        };
+      }
+    }
+  }
+
+  if (!ranAny) {
     return {
       passed: false,
+      isInfraError: true,
       diagnostic: "No .antt verification targets found in crate",
     };
   }
-  for (const file of anttFiles) {
-    const res = runAnttCheck(config, file, { noCache: true, cwd: sandboxDir });
-    if (!res.passed) {
-      return {
-        passed: false,
-        diagnostic: res.diagnostics.slice(0, 3).join(" | "),
-      };
-    }
-  }
+
   return { passed: true };
 }
 
 async function verifySnapshotDirAsync(
   config: HarnessConfig,
   sandboxDir: string
-): Promise<{ passed: boolean; diagnostic?: string }> {
+): Promise<SnapshotVerifyResult> {
   const rtFiles = collectRtTargets(sandboxDir);
-  const rattlePlan = buildRattleProvedCommand(config, sandboxDir);
+  const anttFiles = collectAnttTargets(sandboxDir);
+  let ranAny = false;
 
-  if (rtFiles.length > 0 && rattlePlan.backend !== "unavailable") {
-    const out = await runSubprocessAsync(rattlePlan.cmd, {
-      cwd: rattlePlan.cwd,
-      env: config.rattleBinPath ? { RATTLE_BIN: config.rattleBinPath } : {},
-    });
-    if (out.exitCode !== 0) {
-      const combined = [out.stdout, out.stderr].filter(Boolean).join("\n");
+  if (rtFiles.length > 0) {
+    let rattlePlan;
+    try {
+      rattlePlan = buildRattleProvedCommand(config, sandboxDir);
+    } catch (err) {
       return {
         passed: false,
-        diagnostic: combined
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .slice(0, 3)
-          .join(" | "),
+        isInfraError: true,
+        diagnostic: err instanceof Error ? err.message : String(err),
       };
     }
-    return { passed: true };
+    if (rattlePlan.backend !== "unavailable") {
+      ranAny = true;
+      const out = await runSubprocessAsync(rattlePlan.cmd, {
+        cwd: rattlePlan.cwd,
+        env: config.rattleBinPath ? { RATTLE_BIN: config.rattleBinPath } : {},
+      });
+      if (out.exitCode !== 0) {
+        const combined = [out.stdout, out.stderr].filter(Boolean).join("\n");
+        return {
+          passed: false,
+          isInfraError: out.timedOut || out.exitCode === 124 || out.exitCode === 127,
+          diagnostic: combined
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(0, 3)
+            .join(" | "),
+        };
+      }
+    }
   }
 
-  const anttFiles = collectAnttTargets(sandboxDir);
-  if (anttFiles.length === 0) {
+  if (anttFiles.length > 0) {
+    if (!config.anttBinPath || !existsSync(config.anttBinPath)) {
+      return {
+        passed: false,
+        isInfraError: true,
+        diagnostic: "antt binary not found",
+      };
+    }
+    ranAny = true;
+    for (const file of anttFiles) {
+      const out = await runSubprocessAsync(
+        [config.anttBinPath, "check", "--no-cache", resolve(file)],
+        { cwd: sandboxDir }
+      );
+      const parsed = parseAnttCheckOutput(out, false);
+      if (!parsed.passed) {
+        const isInfraError =
+          out.timedOut ||
+          out.exitCode === 124 ||
+          out.exitCode === 127 ||
+          (out.exitCode === 3 && parsed.rejectedDeclarations === 0);
+        return {
+          passed: false,
+          isInfraError,
+          diagnostic: parsed.diagnostics.slice(0, 3).join(" | "),
+        };
+      }
+    }
+  }
+
+  if (!ranAny) {
     return {
       passed: false,
+      isInfraError: true,
       diagnostic: "No .antt verification targets found in crate",
     };
   }
-  if (!config.anttBinPath || !existsSync(config.anttBinPath)) {
-    return { passed: false, diagnostic: "antt binary not found" };
-  }
 
-  for (const file of anttFiles) {
-    const out = await runSubprocessAsync(
-      [config.anttBinPath, "check", "--no-cache", resolve(file)],
-      { cwd: sandboxDir }
-    );
-    const combined = [out.stdout, out.stderr].filter(Boolean).join("\n");
-    let rejected = 0;
-    let holes = 0;
-    for (const m of combined.matchAll(
-      /(\d+)\s+declaration\(s\)\s+admitted,\s+(\d+)\s+rejected,\s+(\d+)\s+with holes/g
-    )) {
-      rejected += Number(m[2]);
-      holes += Number(m[3]);
-    }
-    if (out.exitCode !== 0 || rejected > 0 || holes > 0) {
-      return {
-        passed: false,
-        diagnostic: combined
-          .split("\n")
-          .map((l) => l.trim())
-          .filter((l) => l.length > 0 && !l.startsWith("antt: cache:"))
-          .slice(0, 3)
-          .join(" | "),
-      };
-    }
-  }
   return { passed: true };
 }
 
 function prepareMutantSandbox(absRoot: string, mutant: CandidateMutant): string {
+  const realRoot = realpathSync(absRoot);
   const sandbox = mkdtempSync(join(tmpdir(), "clad-mutant-"));
   try {
-    cpSync(absRoot, sandbox, {
+    cpSync(realRoot, sandbox, {
       recursive: true,
       filter: (src) => {
-        const base = src.split("/").pop() ?? "";
+        if (src === realRoot) return true;
+        const base = basename(src);
         if (
           base === ".git" ||
           base === "node_modules" ||
@@ -864,6 +998,9 @@ function prepareMutantSandbox(absRoot: string, mutant: CandidateMutant): string 
       },
     });
     const targetPath = join(sandbox, mutant.relFile);
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      throw new Error(`Refusing to mutate symbolic link "${mutant.relFile}"`);
+    }
     const lines = readFileSync(targetPath, "utf8").split("\n");
     lines[mutant.line - 1] = mutant.mutatedLine;
     writeFileSync(targetPath, lines.join("\n"), "utf8");
@@ -876,7 +1013,8 @@ function prepareMutantSandbox(absRoot: string, mutant: CandidateMutant): string 
 
 function summarizeReport(
   absRoot: string,
-  results: MutantResult[]
+  results: MutantResult[],
+  stats: { totalCandidatesBeforeCap: number; truncated: boolean }
 ): MutationReport {
   const killed = results.filter((r) => r.status === "killed").length;
   const survived = results.filter((r) => r.status === "survived").length;
@@ -889,12 +1027,15 @@ function summarizeReport(
   if (totalMutants === 0) {
     status = "NO_MUTANTS";
     passed = false;
-  } else if (survived === 0 && errors === 0) {
-    status = "STRONG_SPEC";
-    passed = true;
-  } else {
+  } else if (survived > 0) {
     status = "WEAK_SPEC_DETECTED";
     passed = false;
+  } else if (errors > 0) {
+    status = "BASELINE_FAILED";
+    passed = false;
+  } else {
+    status = "STRONG_SPEC";
+    passed = true;
   }
 
   return {
@@ -902,6 +1043,8 @@ function summarizeReport(
     baselinePassed: true,
     status,
     totalMutants,
+    totalCandidatesBeforeCap: stats.totalCandidatesBeforeCap,
+    truncated: stats.truncated,
     killed,
     survived,
     errors,
@@ -927,6 +1070,8 @@ export function runSpecMutationSuite(
       baselineDiagnostic: baseline.diagnostic ?? null,
       status: "BASELINE_FAILED",
       totalMutants: 0,
+      totalCandidatesBeforeCap: 0,
+      truncated: false,
       killed: 0,
       survived: 0,
       errors: 1,
@@ -936,7 +1081,8 @@ export function runSpecMutationSuite(
     };
   }
 
-  const candidates = generateCandidateMutants(absRoot, options);
+  const gen = generateCandidateMutantsWithStats(absRoot, options);
+  const candidates = gen.candidates;
   const results: MutantResult[] = [];
 
   for (const mutant of candidates) {
@@ -952,7 +1098,11 @@ export function runSpecMutationSuite(
         operator: mutant.operator,
         originalLine: mutant.originalLine.trim(),
         mutatedLine: mutant.mutatedLine.trim(),
-        status: check.passed ? "survived" : "killed",
+        status: check.passed
+          ? "survived"
+          : check.isInfraError
+            ? "error"
+            : "killed",
         durationMs: Date.now() - start,
         diagnostic: check.diagnostic,
       });
@@ -973,7 +1123,7 @@ export function runSpecMutationSuite(
     }
   }
 
-  return summarizeReport(absRoot, results);
+  return summarizeReport(absRoot, results, gen);
 }
 
 /**
@@ -995,6 +1145,8 @@ export async function runSpecMutationSuiteAsync(
       baselineDiagnostic: baseline.diagnostic ?? null,
       status: "BASELINE_FAILED",
       totalMutants: 0,
+      totalCandidatesBeforeCap: 0,
+      truncated: false,
       killed: 0,
       survived: 0,
       errors: 1,
@@ -1004,7 +1156,8 @@ export async function runSpecMutationSuiteAsync(
     };
   }
 
-  const candidates = generateCandidateMutants(absRoot, options);
+  const gen = generateCandidateMutantsWithStats(absRoot, options);
+  const candidates = gen.candidates;
   const concurrency = Math.max(1, options.concurrency ?? 4);
   const results = new Array<MutantResult>(candidates.length);
   let nextIdx = 0;
@@ -1026,7 +1179,11 @@ export async function runSpecMutationSuiteAsync(
           operator: mutant.operator,
           originalLine: mutant.originalLine.trim(),
           mutatedLine: mutant.mutatedLine.trim(),
-          status: check.passed ? "survived" : "killed",
+          status: check.passed
+            ? "survived"
+            : check.isInfraError
+              ? "error"
+              : "killed",
           durationMs: Date.now() - start,
           diagnostic: check.diagnostic,
         };
@@ -1049,12 +1206,13 @@ export async function runSpecMutationSuiteAsync(
   };
 
   await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () =>
-      worker()
+    Array.from(
+      { length: Math.min(concurrency, Math.max(1, candidates.length)) },
+      () => worker()
     )
   );
 
-  return summarizeReport(absRoot, results);
+  return summarizeReport(absRoot, results, gen);
 }
 
 export function formatMutationMarkdown(report: MutationReport): string {
@@ -1072,6 +1230,12 @@ export function formatMutationMarkdown(report: MutationReport): string {
     `- **Status:** \`${report.status}\``,
   ];
 
+  if (report.truncated) {
+    lines.push(
+      `- **Truncated:** Capped at ${report.totalMutants} of ${report.totalCandidatesBeforeCap} candidate mutants (stratified across files).`
+    );
+  }
+
   if (report.status === "NO_MUTANTS") {
     lines.push(
       ``,
@@ -1080,7 +1244,7 @@ export function formatMutationMarkdown(report: MutationReport): string {
   } else if (report.status === "BASELINE_FAILED") {
     lines.push(
       ``,
-      `> **BASELINE FAILED:** ${report.baselineDiagnostic ?? "Crate failed verification before mutation testing could run."}`
+      `> **BASELINE FAILED:** ${report.baselineDiagnostic ?? "Crate failed verification or mutant sandbox execution errored."}`
     );
   }
 

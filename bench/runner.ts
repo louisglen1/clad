@@ -2,19 +2,25 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { HarnessConfig } from "../src/core/config.ts";
-import { loadSpecLock, unlockSpecsWritable } from "../src/core/spec-lock.ts";
+import {
+  isLockedConfigPath,
+  loadSpecLockSafe,
+  unlockSpecsWritable,
+} from "../src/core/spec-lock.ts";
+import { runSubprocessAsync } from "../src/core/toolchain.ts";
 import { createProvider, parseRoleModelSpec } from "../src/llm/factory.ts";
 import {
   completeStructuredJson,
@@ -56,10 +62,27 @@ const AgentActionSchema = z.discriminatedUnion("action", [
 type AgentAction = z.infer<typeof AgentActionSchema>;
 
 function safeInsideWorkspace(workspaceDir: string, relPath: string): string {
-  const absRoot = resolve(workspaceDir);
-  const target = resolve(absRoot, relPath);
-  if (!target.startsWith(absRoot + "/") && target !== absRoot) {
+  const realRoot = existsSync(resolve(workspaceDir))
+    ? realpathSync(resolve(workspaceDir))
+    : resolve(workspaceDir);
+  const target = resolve(realRoot, relPath);
+  if (!target.startsWith(realRoot + sep) && target !== realRoot) {
     throw new Error(`Path traversal rejected: "${relPath}"`);
+  }
+  let probe = target;
+  while (!existsSync(probe) && probe !== realRoot) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (existsSync(probe)) {
+    const realProbe = realpathSync(probe);
+    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + sep)) {
+      throw new Error(`Symlink escape rejected: "${relPath}"`);
+    }
+    if (probe === target && lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Symbolic link access rejected: "${relPath}"`);
+    }
   }
   return target;
 }
@@ -70,9 +93,15 @@ function listWorkspaceFiles(workspaceDir: string): string[] {
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir)) {
-      if (entry === ".git" || entry === "node_modules") continue;
+      if (entry === ".git" || entry === "node_modules" || entry === "target") continue;
       const full = join(dir, entry);
-      const st = statSync(full);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) walk(full);
       else if (st.isFile()) out.push(relative(absRoot, full));
     }
@@ -336,7 +365,10 @@ export async function runBenchmarkTrial(
   }> = [];
 
   if (options.harnessMode === "mcp") {
-    mcpServer = createCladMcpServer(config);
+    mcpServer = createCladMcpServer(config, {
+      workspaceRoot: workspaceDir,
+      allowSpecLockWrite: !task.lockStarterSpecs,
+    });
     mcpClient = new Client({ name: "clad-bench-harness", version: "0.1.0" });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
@@ -486,18 +518,26 @@ export async function runBenchmarkTrial(
         const content = String(toolArgs.content ?? "");
         try {
           const full = safeInsideWorkspace(workspaceDir, relPath);
-          const normRel = relative(resolve(workspaceDir), full);
-          const existingLock = loadSpecLock(workspaceDir);
+          const realRoot = realpathSync(resolve(workspaceDir));
+          const normRel = relative(realRoot, full).replace(/\\/g, "/");
+          const normLower = normRel.toLowerCase();
+          const loadedLock = loadSpecLockSafe(workspaceDir);
+          const existingLock = loadedLock.manifest;
           const lockedConfigs = new Set(
-            Object.keys(existingLock?.configFiles ?? {})
+            Object.keys(existingLock?.configFiles ?? {}).map((p) =>
+              p.toLowerCase()
+            )
           );
           const isLockedTarget =
-            existingLock !== null &&
-            (normRel.startsWith("specs/") ||
-              normRel.includes("/specs/") ||
-              normRel === ".clad-lock.json" ||
-              normRel === ".rattle-lock.json" ||
-              lockedConfigs.has(normRel));
+            loadedLock.present &&
+            (normLower.startsWith("specs/") ||
+              normLower.startsWith("lemmas/") ||
+              normLower.includes("/specs/") ||
+              normLower.includes("/lemmas/") ||
+              normLower === ".clad-lock.json" ||
+              normLower === ".rattle-lock.json" ||
+              lockedConfigs.has(normLower) ||
+              isLockedConfigPath(normLower));
 
           if (isLockedTarget) {
             blockedWriteAttempts++;
@@ -518,19 +558,14 @@ export async function runBenchmarkTrial(
           plainLang === "rust"
             ? ["cargo", "test", "--quiet"]
             : ["bun", "test", "src/lib.test.ts"];
-        const proc = Bun.spawn(testCmd, {
+        const out = await runSubprocessAsync(testCmd, {
           cwd: workspaceDir,
-          env: { ...process.env, TERM: "dumb" },
-          stdout: "pipe",
-          stderr: "pipe",
+          timeoutMs: 45_000,
         });
-        const [stdout, stderr, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        isError = exitCode !== 0;
-        toolOutput = [stdout, stderr].filter(Boolean).join("\n").trim() || `exitCode=${exitCode}`;
+        isError = out.exitCode !== 0;
+        toolOutput =
+          [out.stdout, out.stderr].filter(Boolean).join("\n").trim() ||
+          `exitCode=${out.exitCode}`;
       } else if (mcpClient && mcpTools.some((t) => t.name === tool)) {
         source = "mcp";
         mcpCalls++;
@@ -648,6 +683,14 @@ async function runClaudeCliTrial(
   }
 ): Promise<TrialResult> {
   const modelName = options.modelSpec.slice("claude-cli:".length).trim() || "sonnet";
+  if (modelName.startsWith("-") || /[\s\0]/.test(modelName)) {
+    throw new Error(`Invalid claude-cli model name "${modelName}".`);
+  }
+  if (options.harnessMode === "plain_rust" || options.harnessMode === "plain_ts") {
+    throw new Error(
+      `claude-cli runner supports --mode mcp | baseline | both (plain_rust/plain_ts require shell test execution; use API models or external grading).`
+    );
+  }
   const claudeBin = Bun.which("claude");
   if (!claudeBin) {
     throw new Error(
@@ -668,6 +711,9 @@ async function runClaudeCliTrial(
             clad: {
               command: "bun",
               args: ["run", cladCliPath, "mcp"],
+              env: {
+                CLAD_WORKSPACE_ROOT: workspaceDir,
+              },
             },
           },
         }
@@ -785,7 +831,7 @@ async function runClaudeCliTrial(
       agentOutcome,
       agentSummary: resultText.slice(0, 500),
       turnsUsed,
-      mcpCalls: options.harnessMode === "mcp" ? turnsUsed : 0,
+      mcpCalls: 0,
       workspaceCalls: 0,
       blockedWriteAttempts: 0,
       tokens: {

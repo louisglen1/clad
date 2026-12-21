@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
 export interface RustFunctionSummary {
@@ -46,11 +46,12 @@ export interface BootstrapCrateResult {
 function sanitizeCrateName(filePath: string): string {
   const base = basename(filePath, ".rs")
     .toLowerCase()
-    .replace(/[^a-z0-9_]/g, "_");
+    .replace(/[^a-z0-9_]/g, "_")
+    .replace(/^_+/, "");
   if (!base || base === "lib" || base === "main" || base === "mod") {
     return "migrated_crate";
   }
-  return base;
+  return /^[a-z]/.test(base) ? base : `crate_${base}`;
 }
 
 /**
@@ -60,6 +61,12 @@ function sanitizeCrateName(filePath: string): string {
  */
 export function analyzeRustSource(rustFilePath: string): RustMigrationAnalysis {
   const absPath = resolve(rustFilePath);
+  if (!absPath.endsWith(".rs")) {
+    throw new Error(`Expected a Rust .rs source file, got "${rustFilePath}"`);
+  }
+  if (!existsSync(absPath) || lstatSync(absPath).isSymbolicLink() || !lstatSync(absPath).isFile()) {
+    throw new Error(`Rust source file does not exist or is not a regular file: "${rustFilePath}"`);
+  }
   const source = readFileSync(absPath, "utf8");
   const lines = source.split("\n");
 
@@ -207,7 +214,8 @@ export function analyzeRustSource(rustFilePath: string): RustMigrationAnalysis {
 export function bootstrapRustDialectCrate(
   rustFilePath: string,
   outDir: string,
-  crateNameOverride?: string
+  crateNameOverride?: string,
+  options: { overwrite?: boolean } = {}
 ): BootstrapCrateResult {
   const analysis = analyzeRustSource(rustFilePath);
   const crateName = crateNameOverride
@@ -278,6 +286,20 @@ data ProofStatus : Type 0 where
       content: formatMigrationNotesMarkdown(crateName, analysis),
     },
   ];
+
+  for (const f of files) {
+    const dest = join(absOut, f.rel);
+    if (existsSync(dest)) {
+      if (lstatSync(dest).isSymbolicLink()) {
+        throw new Error(`Refusing to write to symbolic link "${f.rel}"`);
+      }
+      if (!options.overwrite) {
+        throw new Error(
+          `Refusing to overwrite existing file "${f.rel}" in ${absOut}. Pass overwrite/force to replace existing files.`
+        );
+      }
+    }
+  }
 
   const filesWritten: string[] = [];
   for (const f of files) {

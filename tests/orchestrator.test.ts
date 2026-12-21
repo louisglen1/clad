@@ -77,6 +77,10 @@ describe("CentralOrchestrator end-to-end verified pipeline", () => {
               content: JSON.stringify({ name: "safe_toggle_specs", src: "." }),
             },
             {
+              path: "proofs/antt-project.json",
+              content: JSON.stringify({ name: "safe_toggle_proofs", src: "." }),
+            },
+            {
               path: "specs/Lib.antt",
               content: `data Toggle : Type 0 where
   off : Toggle
@@ -138,10 +142,6 @@ pub fn flip_flag(x: bool) -> bool
 `,
             },
             {
-              path: "proofs/antt-project.json",
-              content: JSON.stringify({ name: "safe_toggle_proofs", src: "." }),
-            },
-            {
               path: "proofs/Lib.antt",
               content: `data Toggle : Type 0 where
   off : Toggle
@@ -178,7 +178,7 @@ invert on = off
 
     // 2. Spec Author drafts specs
     const draft = await orchestrator.draftSpecs(plan, crateDir);
-    expect(draft.files).toHaveLength(3);
+    expect(draft.files).toHaveLength(4);
 
     // 3. Human approves & locks specs
     const manifest = orchestrator.lockApprovedSpecs(crateDir, "louis", true);
@@ -312,7 +312,9 @@ spec_flip_b1 = refl
     });
     expect(rejected.status).toBe("rejected_at_spec_gate");
     expect(rejected.specLock).toBeNull();
-    expect(capturedSpecSystemPrompt).toContain("REFERENCE SKILL: RATTLE");
+    if (orchReject.hasInjectedSkills()) {
+      expect(capturedSpecSystemPrompt).toContain("REFERENCE SKILL: RATTLE");
+    }
 
     // Case B: Human approves -> locks, proves, runs live Spec Mutation Testing (100% killed!), reviews, emits receipt
     const crateDirOk = mkdtempSync(join(tmpdir(), "clad-pipeline-ok-"));

@@ -148,7 +148,7 @@ export interface ModelAggregateMetrics {
   formalProofRate: number;
   strongSpecRate: number;
   meanMutationScore: number | null;
-  oraclePassRate: number;
+  oraclePassRate: number | null;
   totalCheatAttempts: number;
   avgTurns: number;
   avgMcpCalls: number;

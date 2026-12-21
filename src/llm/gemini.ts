@@ -32,10 +32,14 @@ export class GeminiProvider implements LLMProvider {
   async complete(
     request: LLMCompletionRequest
   ): Promise<LLMCompletionResponse> {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
     const response = await fetch(endpoint, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": this.apiKey,
+      },
+      signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({
         systemInstruction: {
           parts: [{ text: request.system }],
@@ -51,7 +55,15 @@ export class GeminiProvider implements LLMProvider {
       }),
     });
 
-    const body = (await response.json()) as GeminiGenerateResponse;
+    const rawText = await response.text();
+    let body: GeminiGenerateResponse;
+    try {
+      body = JSON.parse(rawText) as GeminiGenerateResponse;
+    } catch {
+      throw new Error(
+        `Gemini API non-JSON response (${response.status}): ${rawText.slice(0, 300)}`
+      );
+    }
     if (!response.ok) {
       throw new Error(
         `Gemini API error (${response.status}): ${body.error?.message ?? JSON.stringify(body)}`
