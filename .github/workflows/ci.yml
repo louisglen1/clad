@@ -4,10 +4,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  typecheck-and-test:
-    runs-on: ubuntu-latest
+  check-and-plain-bench:
+    name: Typecheck, Tests, Plain Baselines & Binary (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -17,11 +31,118 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Setup Rust (for Plain Rust baseline benchmark)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Test
+      - name: Run unit, MCP & plain-baseline tests
         run: bun test
+
+      - name: Self-test Plain Rust baseline benchmark (7 tasks)
+        run: bun run bench run --models mock:reference --mode plain_rust
+
+      - name: Self-test Plain TypeScript baseline benchmark (7 tasks)
+        run: bun run bench run --models mock:reference --mode plain_ts
+
+      - name: Build and smoke-test standalone CLI binary
+        run: |
+          bun run build
+          ./dist/clad --help > /dev/null
+          ./dist/clad doctor
+
+  live-antt-and-action:
+    name: Live AnTT Verification, 21-Trial Benchmark & Action Dogfood
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout clad
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust (stable for plain_rust + rustup for antt nightly toolchain)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clad dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Checkout upstream anthropics/rattle (shallow)
+        id: rattle
+        run: |
+          git clone --depth 1 https://github.com/anthropics/rattle.git "${RUNNER_TEMP}/rattle"
+          SHA=$(git -C "${RUNNER_TEMP}/rattle" rev-parse HEAD)
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "rattle_dir=${RUNNER_TEMP}/rattle" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache compiled AnTT binary
+        id: antt-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rattle/antt/target/release/antt
+          key: antt-linux-x64-${{ steps.rattle.outputs.sha }}
+
+      - name: Build AnTT binary (cache miss only)
+        if: steps.antt-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}/rattle/antt
+        run: cargo build --release -p antt --bin antt
+
+      - name: Verify AnTT discovery via clad doctor
+        env:
+          CLAD_RATTLE_REPO: ${{ steps.rattle.outputs.rattle_dir }}
+          CLAD_ANTT_BIN: ${{ steps.rattle.outputs.rattle_dir }}/antt/target/release/antt
+        run: |
+          chmod +x "${CLAD_ANTT_BIN}"
+          bun run dev -- doctor
+
+      - name: Run full live AnTT + MCP + Mutation + Benchmark test suite
+        env:
+          CLAD_RATTLE_REPO: ${{ steps.rattle.outputs.rattle_dir }}
+          CLAD_ANTT_BIN: ${{ steps.rattle.outputs.rattle_dir }}/antt/target/release/antt
+        run: bun test
+
+      - name: Run full 21-trial benchmark self-test (mcp + plain_rust + plain_ts)
+        env:
+          CLAD_RATTLE_REPO: ${{ steps.rattle.outputs.rattle_dir }}
+          CLAD_ANTT_BIN: ${{ steps.rattle.outputs.rattle_dir }}/antt/target/release/antt
+        run: |
+          bun run bench run --models mock:reference --mode all --out "${RUNNER_TEMP}/clad-bench" | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Dogfood clad GitHub Action on examples/strong-spec (expect PASS)
+        id: action-strong
+        uses: ./
+        with:
+          crate-dir: ./examples/strong-spec
+          mutate: "true"
+          require-spec-lock: "false"
+          antt-bin: ${{ steps.rattle.outputs.rattle_dir }}/antt/target/release/antt
+
+      - name: Assert strong-spec Action outputs
+        run: |
+          echo "strong-spec verdict=${{ steps.action-strong.outputs.verdict }} mutation=${{ steps.action-strong.outputs.mutation-status }}"
+          test "${{ steps.action-strong.outputs.verdict }}" = "VERIFIED_WITH_TCB_NOTES"
+          test "${{ steps.action-strong.outputs.mutation-status }}" = "STRONG_SPEC"
+
+      - name: Dogfood clad GitHub Action on examples/weak-spec (expect WEAK_SPEC failure)
+        id: action-weak
+        continue-on-error: true
+        uses: ./
+        with:
+          crate-dir: ./examples/weak-spec
+          mutate: "true"
+          require-spec-lock: "false"
+          antt-bin: ${{ steps.rattle.outputs.rattle_dir }}/antt/target/release/antt
+
+      - name: Assert weak-spec Action caught WEAK_SPEC and exited non-zero
+        run: |
+          echo "weak-spec outcome=${{ steps.action-weak.outcome }} verdict=${{ steps.action-weak.outputs.verdict }} mutation=${{ steps.action-weak.outputs.mutation-status }}"
+          test "${{ steps.action-weak.outcome }}" = "failure"
+          test "${{ steps.action-weak.outputs.verdict }}" = "WEAK_SPEC"
+          test "${{ steps.action-weak.outputs.mutation-status }}" = "WEAK_SPEC_DETECTED"
