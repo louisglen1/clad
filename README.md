@@ -176,7 +176,7 @@ Fail PRs automatically on failed proofs, tampered spec-locks, or weak AI-written
 
 ```yaml
 - name: Verify with clad
-  uses: louisglen1/clad@v0.1.0
+  uses: louisglen1/clad@v0.1.1
   with:
     crate-dir: ./my-rattle-crate
     mutate: "true"

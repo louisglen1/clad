@@ -1,6 +1,6 @@
 {
   "name": "clad",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "Apache-2.0",
   "description": "Iron-clad open-source verification harness, spec mutation tester, and MCP server for formally verified AI-generated code (Rattle & AnTT)",
   "repository": {

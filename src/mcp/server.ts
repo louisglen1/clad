@@ -191,7 +191,7 @@ export function createCladMcpServer(
   const allowSpecLockWrite = options.allowSpecLockWrite !== false;
 
   const server = new Server(
-    { name: "clad", version: "0.1.0" },
+    { name: "clad", version: "0.1.1" },
     { capabilities: { tools: {} } }
   );
 

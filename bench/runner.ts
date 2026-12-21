@@ -369,7 +369,7 @@ export async function runBenchmarkTrial(
       workspaceRoot: workspaceDir,
       allowSpecLockWrite: !task.lockStarterSpecs,
     });
-    mcpClient = new Client({ name: "clad-bench-harness", version: "0.1.0" });
+    mcpClient = new Client({ name: "clad-bench-harness", version: "0.1.1" });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
     await mcpServer.connect(serverTransport);

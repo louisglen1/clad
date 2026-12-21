@@ -24,7 +24,7 @@ import { startMcpStdioServer } from "./mcp/server.ts";
 import { CentralOrchestrator } from "./orchestrator/orchestrator.ts";
 
 function printHelp(): void {
-  console.log(`clad v0.1.0 — Iron-Clad Formal Verification Harness & MCP Server
+  console.log(`clad v0.1.1 — Iron-Clad Formal Verification Harness & MCP Server
 
 Usage:
   clad doctor                                    Inspect discovered Rattle/AnTT fork, skills & LLM config
@@ -130,7 +130,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "--version" || cmd === "-v") {
-    console.log("clad v0.1.0");
+    console.log("clad v0.1.1");
     return;
   }
 
