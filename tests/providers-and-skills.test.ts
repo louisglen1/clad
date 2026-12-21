@@ -52,6 +52,26 @@ describe("Multi-provider LLM routing and fork skill injection", () => {
     expect(roles.securityReviewer.model).toBe("claude-sonnet-4-5");
   });
 
+  test("returns null rattleRepoPath when no local rattle checkout exists", () => {
+    const prevHome = process.env.HOME;
+    const prevCladRepo = process.env.CLAD_RATTLE_REPO;
+    const prevRattleRepo = process.env.RATTLE_REPO_PATH;
+    try {
+      process.env.HOME = "/nonexistent-clad-ci-home";
+      delete process.env.CLAD_RATTLE_REPO;
+      delete process.env.RATTLE_REPO_PATH;
+      const config = loadConfig();
+      expect(config.rattleRepoPath).toBeNull();
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevCladRepo === undefined) delete process.env.CLAD_RATTLE_REPO;
+      else process.env.CLAD_RATTLE_REPO = prevCladRepo;
+      if (prevRattleRepo === undefined) delete process.env.RATTLE_REPO_PATH;
+      else process.env.RATTLE_REPO_PATH = prevRattleRepo;
+    }
+  });
+
   const skipLocalForkInCi = process.env.CI === "true" && !loadConfig().rattleRepoPath;
 
   test.skipIf(skipLocalForkInCi)(

@@ -88,7 +88,7 @@ export function loadConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfi
   ].filter((p): p is string => Boolean(p));
 
   const discoveredRepo =
-    repoCandidates.find((p) => existsSync(p)) ?? repoCandidates[0] ?? null;
+    repoCandidates.find((p) => existsSync(p)) ?? null;
   const repoLabel = discoveredRepo
     ? `local-fork:${basename(discoveredRepo)}`
     : "none";

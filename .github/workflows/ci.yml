@@ -82,9 +82,9 @@ jobs:
           echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
           echo "rattle_dir=${RUNNER_TEMP}/rattle" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache compiled AnTT binary
+      - name: Restore cached AnTT binary
         id: antt-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/rattle/antt/target/release/antt
           key: antt-linux-x64-${{ steps.rattle.outputs.sha }}
@@ -93,6 +93,13 @@ jobs:
         if: steps.antt-cache.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}/rattle/antt
         run: cargo build --release -p antt --bin antt
+
+      - name: Save compiled AnTT binary to cache
+        if: steps.antt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rattle/antt/target/release/antt
+          key: antt-linux-x64-${{ steps.rattle.outputs.sha }}
 
       - name: Verify AnTT discovery via clad doctor
         env:
