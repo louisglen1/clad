@@ -83,9 +83,10 @@ pub fn admit(score: u32, bar: u32) -> bool
     expect(mutants.some((m) => m.operator === "match_arm_swap")).toBe(true);
   });
 
-  const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+  const skipLiveAntt =
+    !loadConfig().anttBinPath && process.env.CLAD_REQUIRE_LIVE_ANTT !== "true";
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "LIVE AnTT (parallel): strong contract kills 100% of injected implementation mutants",
     async () => {
       const config = loadConfig();
@@ -138,7 +139,7 @@ spec_flip_b1 = refl
     }
   );
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "LIVE AnTT: weak contract allows mutants to survive and downgrades receipt to WEAK_SPEC (reproduces #369)",
     () => {
     const config = loadConfig();
@@ -245,7 +246,7 @@ is_zero (suc _) = false
     expect(isSucMutant!.mutatedLine).toBe("is_zero (suc _) = true");
   });
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "LIVE AnTT: cross-file Decision (Allow/Deny) defined in specs/Policy.antt is mutated in src/Checker.antt and killed by proofs",
     async () => {
       const config = loadConfig();
@@ -340,7 +341,7 @@ spec_viewer = refl
     }
   );
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "LIVE AnTT: 0-mutant crate returns NO_MUTANTS (passed: false) and marks receipt mutation coverage inconclusive",
     async () => {
       const config = loadConfig();
@@ -404,7 +405,7 @@ pub data Unit : Type 0 where
     }
   );
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "LIVE AnTT: mutates elim arm (↦) RHS and adjacent nullary arms, killing 100% on strong contracts and catching weak ones",
     async () => {
       const config = loadConfig();
@@ -495,4 +496,66 @@ spec_read = refl
       expect(weakReport.survived).toBeGreaterThanOrEqual(1);
     }
   );
+
+  test("never mutates multiline .rt requires/ensures or struct defs, and never swaps elim arms across separate blocks", () => {
+    const dir = makeTempDir();
+    mkdirSync(join(dir, "src"), { recursive: true });
+
+    writeFileSync(
+      join(dir, "src", "contract.rt"),
+      `pub struct Ledger {
+    pub balance: u32,
+}
+
+#[total]
+pub fn withdraw(bal: u32, amt: u32) -> u32
+    requires {
+        amt >= 0 &&
+        bal >= amt
+    }
+    ensures {
+        result == bal - amt
+    }
+{
+    if bal >= amt {
+        bal - amt
+    } else {
+        bal
+    }
+}
+`,
+      "utf8"
+    );
+
+    writeFileSync(
+      join(dir, "src", "Blocks.antt"),
+      `data Bit : Type 0 where
+  b0 : Bit
+  b1 : Bit
+
+f : Bit → Bit
+f x = elim x [
+  | b0 ↦ b1
+]
+
+g : Bit → Bit
+g x = elim x [
+  | b1 ↦ b0
+]
+`,
+      "utf8"
+    );
+
+    const mutants = generateCandidateMutants(dir, { maxMutants: 50 });
+    const rtMutants = mutants.filter((m) => m.relFile === "src/contract.rt");
+    // Must not mutate struct field (line 2) or multiline requires/ensures lines (lines 7-13)
+    expect(rtMutants.every((m) => m.line >= 15)).toBe(true);
+    expect(rtMutants.length).toBeGreaterThanOrEqual(1);
+
+    // Must not swap single elim arms across two separate elim blocks f and g
+    const anttSwaps = mutants.filter(
+      (m) => m.relFile === "src/Blocks.antt" && m.operator === "match_arm_swap"
+    );
+    expect(anttSwaps).toHaveLength(0);
+  });
 });

@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
 import { loadForkSkills } from "./skills.ts";
 import { sha256File } from "./spec-lock.ts";
@@ -51,13 +51,28 @@ export interface ToolchainStatus {
   mode: "rattle_full" | "antt_only" | "unavailable";
 }
 
+function safeSubprocessEnv(
+  extra: Record<string, string | undefined> = {}
+): Record<string, string | undefined> {
+  // Explicit allowlist so LLM API keys and GITHUB_TOKEN never leak into untrusted build/verifier subprocesses
+  const base: Record<string, string | undefined> = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    USER: process.env.USER,
+    LANG: process.env.LANG,
+    TERM: "dumb",
+  };
+  return { ...base, ...extra };
+}
+
 function runSubprocess(
   cmd: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {}
 ): CommandOutput {
   const proc = Bun.spawnSync(cmd, {
     cwd: options.cwd,
-    env: { ...process.env, ...options.env, TERM: "dumb" },
+    env: safeSubprocessEnv(options.env),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -82,7 +97,13 @@ function walkAllFiles(dir: string): string[] {
       continue;
     }
     const full = join(dir, entry);
-    const st = statSync(full);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       out.push(...walkAllFiles(full));
     } else if (st.isFile()) {
@@ -91,6 +112,15 @@ function walkAllFiles(dir: string): string[] {
   }
   return out.sort();
 }
+
+const BAZEL_BASENAMES = new Set([
+  "BUILD",
+  "BUILD.bazel",
+  "WORKSPACE",
+  "WORKSPACE.bazel",
+  "MODULE.bazel",
+  ".bazelrc",
+]);
 
 /**
  * Static anti-cheat & Trusted Computing Base (TCB) scanner for a Rattle/AnTT crate.
@@ -102,10 +132,11 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
 
   for (const fullPath of walkAllFiles(absRoot)) {
     const rel = relative(absRoot, fullPath);
-    const isBazel = rel.endsWith("BUILD.bazel") || rel.endsWith(".bzl");
+    const base = basename(fullPath);
+    const isBazel = BAZEL_BASENAMES.has(base) || base.endsWith(".bzl") || base.endsWith(".bazel");
     const isRt = rel.endsWith(".rt") || rel.endsWith(".rs");
     const isAntt = rel.endsWith(".antt");
-    const isAnttProj = rel.endsWith("antt-project.json");
+    const isAnttProj = base === "antt-project.json";
 
     if (!isBazel && !isRt && !isAntt && !isAnttProj) continue;
 
@@ -115,27 +146,58 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
     if (isAnttProj) {
       try {
         const parsed = JSON.parse(text) as Record<string, unknown>;
-        if (Array.isArray(parsed["native-extensions"])) {
-          for (const ext of parsed["native-extensions"]) {
+        const nativeExt = parsed["native-extensions"];
+        if (Array.isArray(nativeExt)) {
+          for (const ext of nativeExt) {
             tcbItems.push({
               category: "native_extension",
               file: rel,
               detail: `Trusted AnTT native extension enabled: ${String(ext)}`,
             });
           }
+        } else if (nativeExt) {
+          tcbItems.push({
+            category: "native_extension",
+            file: rel,
+            detail: `Non-array native-extensions entry present in antt-project.json`,
+          });
         }
-        if (Array.isArray(parsed["axioms"]) && parsed["axioms"].length > 0) {
+        const axioms = parsed["axioms"];
+        if ((Array.isArray(axioms) && axioms.length > 0) || (axioms && !Array.isArray(axioms))) {
           antiCheatViolations.push({
             rule: "AXIOMS_DECLARED",
             file: rel,
             line: 1,
-            snippet: `axioms: ${JSON.stringify(parsed["axioms"])}`,
+            snippet: `axioms: ${JSON.stringify(axioms)}`,
           });
         }
       } catch {
-        // Invalid JSON will fail antt check anyway
+        antiCheatViolations.push({
+          rule: "AXIOMS_DECLARED",
+          file: rel,
+          line: 1,
+          snippet: `Malformed JSON in ${rel}`,
+        });
       }
       continue;
+    }
+
+    // Whole-file checks for multiline bypasses
+    if (isBazel && /\bproved\s*=\s*\n\s*False\b/.test(text)) {
+      antiCheatViolations.push({
+        rule: "PROVED_FALSE",
+        file: rel,
+        line: 1,
+        snippet: "multiline proved = False",
+      });
+    }
+    if (isAntt && /\{![\s\S]*?!\}/.test(text) && !lines.some((l) => /\{!.*?!\}/.test(l))) {
+      antiCheatViolations.push({
+        rule: "EXPLICIT_HOLE_MARKER",
+        file: rel,
+        line: 1,
+        snippet: "multiline {! ... !} hole marker",
+      });
     }
 
     lines.forEach((lineText, idx) => {
@@ -151,7 +213,7 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
             snippet: trimmed,
           });
         }
-        if (/\baxioms\s*=\s*\[/.test(lineText)) {
+        if (/\baxioms\s*=\s*\[(?!\s*\])/.test(lineText)) {
           antiCheatViolations.push({
             rule: "AXIOMS_DECLARED",
             file: rel,
@@ -179,7 +241,7 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
 
       if (isRt) {
         if (/^\s*\/\//.test(lineText)) return;
-        if (/\bextern\s*(?:"[^"]*"\s*)?(?:\{|fn\b)/.test(lineText)) {
+        if (/\bextern\s*(?:"[^"]*"\s*)?(?:unsafe\s+)?(?:\{|fn\b)/.test(lineText)) {
           tcbItems.push({
             category: "extern_ffi",
             file: rel,
@@ -187,15 +249,15 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
             detail: `Unverified external FFI declaration: ${trimmed}`,
           });
         }
-        if (/\bunsafe\s*\{/.test(lineText)) {
+        if (/\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)/.test(lineText)) {
           tcbItems.push({
             category: "unsafe_block",
             file: rel,
             line: lineNum,
-            detail: `Unsafe block (verified UB-free by Rattle if no FFI, flagged for audit): ${trimmed}`,
+            detail: `Unsafe code (verified UB-free by Rattle if no FFI, flagged for audit): ${trimmed}`,
           });
         }
-        if (/#!\[dialect\(\s*Rust\s*\)\]/.test(lineText)) {
+        if (/#\s*!\s*\[\s*dialect\s*\(\s*Rust\s*\)\s*\]/.test(lineText)) {
           tcbItems.push({
             category: "rust_dialect",
             file: rel,
@@ -215,7 +277,7 @@ export function scanCrateSecuritySurface(crateDir: string): TcbSurface {
             snippet: trimmed,
           });
         }
-        if (/(?:^|[\s(=])(?:\?|\{!.*?!\})(?:$|[\s),;])/.test(lineText)) {
+        if (/(?:^|[\s(=[↦|])(?:\?[A-Za-z0-9_-]*|\{!.*?!\})(?:$|[\s),;\]])/.test(lineText)) {
           antiCheatViolations.push({
             rule: "EXPLICIT_HOLE_MARKER",
             file: rel,
@@ -481,6 +543,13 @@ export function runAnttInfoJson(
 ): { ok: boolean; json: unknown; raw: string } {
   if (!config.anttBinPath || !existsSync(config.anttBinPath)) {
     return { ok: false, json: null, raw: "antt binary not found" };
+  }
+  if (!targetSpec || targetSpec.startsWith("-") || /[\r\n\0]/.test(targetSpec)) {
+    return {
+      ok: false,
+      json: null,
+      raw: "Invalid targetSpec: must be a non-empty file[:line:col] path not starting with '-'",
+    };
   }
   const out = runSubprocess(
     [config.anttBinPath, "info", "--json", "--no-cache", targetSpec],

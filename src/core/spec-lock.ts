@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   readdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
@@ -26,12 +26,21 @@ export function sha256File(filePath: string): string {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
+const IGNORED_DIRS = new Set([".git", "node_modules", ".memorygraph", "target"]);
+
 function walkFiles(dir: string, extension: string): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
+    if (IGNORED_DIRS.has(entry) || entry.startsWith("bazel-")) continue;
     const full = join(dir, entry);
-    const st = statSync(full);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       out.push(...walkFiles(full, extension));
     } else if (st.isFile() && full.endsWith(extension)) {
@@ -41,30 +50,114 @@ function walkFiles(dir: string, extension: string): string[] {
   return out.sort();
 }
 
-const LOCKED_CONFIG_BASENAMES = new Set(["antt-project.json", "BUILD.bazel"]);
+const LOCKED_CONFIG_BASENAMES = new Set([
+  "antt-project.json",
+  "BUILD.bazel",
+  "BUILD",
+  "MODULE.bazel",
+  "WORKSPACE",
+  "WORKSPACE.bazel",
+  ".bazelrc",
+]);
 
 function walkConfigFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
-    if (
-      entry === ".git" ||
-      entry === "node_modules" ||
-      entry === ".memorygraph" ||
-      entry === "target" ||
-      entry.startsWith("bazel-")
-    ) {
+    if (IGNORED_DIRS.has(entry) || entry.startsWith("bazel-")) {
       continue;
     }
     const full = join(dir, entry);
-    const st = statSync(full);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       out.push(...walkConfigFiles(full));
-    } else if (st.isFile() && LOCKED_CONFIG_BASENAMES.has(basename(full))) {
+    } else if (
+      st.isFile() &&
+      (LOCKED_CONFIG_BASENAMES.has(basename(full)) || full.endsWith(".bzl"))
+    ) {
       out.push(full);
     }
   }
   return out.sort();
+}
+
+function safeLockedPath(absRoot: string, relPath: string): string | null {
+  const target = resolve(absRoot, relPath);
+  if (!target.startsWith(absRoot + "/")) return null;
+  return target;
+}
+
+/**
+ * Masks comments (`// ...`, `/* ... *\/`) and string/char literals with spaces
+ * (preserving newlines) so comment/string decoys cannot spoof or duplicate `.rt`
+ * contracts during extraction.
+ */
+function stripCommentsAndStringsForContractScan(source: string): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+    // Block comment (supports Rust nested /* /* */ */)
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out.push(" ", " ");
+      i += 2;
+      while (i < source.length && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth++;
+          out.push(" ", " ");
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth--;
+          out.push(" ", " ");
+          i += 2;
+        } else {
+          out.push(source[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+      }
+      continue;
+    }
+    // Normal string literal (keep crate attribute strings like #![targets("x86_64-linux")] intact by only masking bodies outside #[...] / #![...])
+    if (ch === '"') {
+      out.push('"');
+      i++;
+      while (i < source.length) {
+        const c = source[i]!;
+        if (c === "\\" && i + 1 < source.length) {
+          out.push(" ", " ");
+          i += 2;
+        } else if (c === '"') {
+          out.push('"');
+          i++;
+          break;
+        } else {
+          out.push(c === "\n" ? "\n" : " ");
+          i++;
+        }
+      }
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join("");
 }
 
 function normalizeWhitespace(s: string): string {
@@ -149,11 +242,16 @@ export function extractRtContracts(
   source: string
 ): ExtractedContract[] {
   const contracts: ExtractedContract[] = [];
+  const masked = stripCommentsAndStringsForContractScan(source);
 
   // 1. Capture crate-level inner attributes (#![total], #![never_panics], #![targets(...)], #![dialect(...)])
+  // Match offsets on `masked` (so comments are ignored) and slice real attribute text from `source`.
   const crateAttrs = Array.from(
-    source.matchAll(/^#!\[[^\]]+\]/gm),
-    (m) => normalizeWhitespace(m[0])
+    masked.matchAll(/^\s*#!\[[^\]]+\]/gm),
+    (m) => {
+      const start = m.index ?? 0;
+      return normalizeWhitespace(source.slice(start, start + m[0].length));
+    }
   );
   if (crateAttrs.length > 0) {
     const payload = JSON.stringify({ symbol: "<crate>", attributes: crateAttrs });
@@ -171,29 +269,35 @@ export function extractRtContracts(
 
   // 2. Capture function declarations and their preceding contract attributes + clauses
   const fnRegex =
-    /((?:^\s*#\[[^\]]+\]\s*\n)*)\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^\n{;]+?))?(?=\s*(?:where\b|requires\b|ensures\b|\{|;))/gm;
+    /((?:^\s*#\[[^\]]+\]\s*\n)*)\s*((?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?)fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^\n{;]+?))?(?=\s*(?:where\b|requires\b|ensures\b|\{|;))/gm;
 
-  for (const match of source.matchAll(fnRegex)) {
-    const attrBlock = match[1] ?? "";
-    const fnName = match[2]!;
-    const params = normalizeWhitespace(match[3] ?? "");
-    const retType = match[4] ? normalizeWhitespace(match[4]) : "()";
+  for (const match of masked.matchAll(fnRegex)) {
+    const matchStart = match.index ?? 0;
+    const rawAttrSlice = source.slice(
+      matchStart,
+      matchStart + (match[1] ?? "").length
+    );
+    const qualifiers = normalizeWhitespace(match[2] ?? "");
+    const fnName = match[3]!;
+    const generics = match[4] ? normalizeWhitespace(match[4]) : "";
+    const params = normalizeWhitespace(match[5] ?? "");
+    const retType = match[6] ? normalizeWhitespace(match[6]) : "()";
     const attributes = Array.from(
-      attrBlock.matchAll(/#\[[^\]]+\]/g),
+      rawAttrSlice.matchAll(/#\[[^\]]+\]/g),
       (m) => normalizeWhitespace(m[0])
     );
 
     const requires: string[] = [];
     const ensures: string[] = [];
+    let whereClause = "";
 
-    // Scan forward from end of fn signature until the function body `{` or `;`
-    let cursor = (match.index ?? 0) + match[0].length;
-    while (cursor < source.length) {
-      // Skip whitespace and line comments
-      const ws = source.slice(cursor).match(/^(?:\s+|\/\/[^\n]*\n?)+/);
+    // Scan forward on masked source (comments already whitespace) until the function body `{` or `;`
+    let cursor = matchStart + match[0].length;
+    while (cursor < masked.length) {
+      const ws = masked.slice(cursor).match(/^\s+/);
       if (ws) cursor += ws[0].length;
 
-      const tail = source.slice(cursor);
+      const tail = masked.slice(cursor);
       const clauseMatch = tail.match(
         /^(requires|ensures)(?:\s+([A-Za-z_][A-Za-z0-9_-]*))?\s*\{/
       );
@@ -213,10 +317,13 @@ export function extractRtContracts(
         continue;
       }
 
-      // Skip `where ...` bounds until requires/ensures/`{`
+      // Capture `where ...` bounds until requires/ensures/`{`
       if (tail.startsWith("where")) {
         const nextClause = tail.search(/\b(requires|ensures)\b|\{|;/);
         if (nextClause <= 0) break;
+        whereClause = normalizeWhitespace(
+          source.slice(cursor, cursor + nextClause)
+        );
         cursor += nextClause;
         continue;
       }
@@ -224,7 +331,9 @@ export function extractRtContracts(
       break;
     }
 
-    const signature = `fn ${fnName}(${params}) -> ${retType}`;
+    const prefix = qualifiers ? `${qualifiers} ` : "";
+    const whereSuffix = whereClause ? ` ${whereClause}` : "";
+    const signature = `${prefix}fn ${fnName}${generics}(${params}) -> ${retType}${whereSuffix}`;
     const canonical = JSON.stringify({
       symbol: fnName,
       attributes,
@@ -247,7 +356,7 @@ export function extractRtContracts(
 
   // 3. Capture ghost invariants/models (`ghost name: { ... }` or `ghost Name = { ... }`)
   const ghostRegex = /\bghost\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*\{/g;
-  for (const match of source.matchAll(ghostRegex)) {
+  for (const match of masked.matchAll(ghostRegex)) {
     const ghostName = match[1]!;
     const braceOffset = (match.index ?? 0) + match[0].length - 1;
     const extracted = extractBalancedBraces(source, braceOffset);
@@ -401,12 +510,20 @@ export function verifySpecLock(
   );
 
   for (const [relPath, expectedSha] of Object.entries(manifest.specFiles)) {
-    const fullPath = join(absRoot, relPath);
-    if (!existsSync(fullPath)) {
+    const fullPath = safeLockedPath(absRoot, relPath);
+    if (!fullPath) {
+      violations.push({
+        code: "PATH_TRAVERSAL",
+        path: relPath,
+        detail: `Locked spec path escapes crate root`,
+      });
+      continue;
+    }
+    if (!existsSync(fullPath) || lstatSync(fullPath).isSymbolicLink() || !lstatSync(fullPath).isFile()) {
       violations.push({
         code: "SPEC_FILE_DELETED",
         path: relPath,
-        detail: `Locked spec file was deleted`,
+        detail: `Locked spec file was deleted or replaced with non-file`,
       });
       continue;
     }
@@ -430,16 +547,37 @@ export function verifySpecLock(
     }
   }
 
-  // 3. Check extracted `.rt` contracts (body edits allowed; contract weakening blocked!)
+  // 3. Check extracted `.rt` contracts (body edits allowed; contract weakening, duplication, or unapproved .rt files blocked!)
+  const currentRtPaths = new Set(
+    walkFiles(join(absRoot, "src"), ".rt").map((p) => relative(absRoot, p))
+  );
+  for (const relPath of currentRtPaths) {
+    if (!(relPath in manifest.rtContracts)) {
+      violations.push({
+        code: "RT_FILE_ADDED",
+        path: relPath,
+        detail: `Unapproved .rt file added under src/ after lock`,
+      });
+    }
+  }
+
   for (const [relPath, expectedContracts] of Object.entries(
     manifest.rtContracts
   )) {
-    const fullPath = join(absRoot, relPath);
-    if (!existsSync(fullPath)) {
+    const fullPath = safeLockedPath(absRoot, relPath);
+    if (!fullPath) {
+      violations.push({
+        code: "PATH_TRAVERSAL",
+        path: relPath,
+        detail: `Locked .rt path escapes crate root`,
+      });
+      continue;
+    }
+    if (!existsSync(fullPath) || lstatSync(fullPath).isSymbolicLink() || !lstatSync(fullPath).isFile()) {
       violations.push({
         code: "RT_FILE_DELETED",
         path: relPath,
-        detail: `Locked .rt file was deleted`,
+        detail: `Locked .rt file was deleted or replaced with non-file`,
       });
       continue;
     }
@@ -447,38 +585,77 @@ export function verifySpecLock(
       relPath,
       readFileSync(fullPath, "utf8")
     );
-    const currentBySymbol = new Map(
-      currentContracts.map((c) => [c.symbol, c])
-    );
+    // Group by symbol as arrays (never last-wins Map) to prevent duplicate-symbol spoofing
+    const currentBySymbol = new Map<string, ExtractedContract[]>();
+    for (const c of currentContracts) {
+      const arr = currentBySymbol.get(c.symbol) ?? [];
+      arr.push(c);
+      currentBySymbol.set(c.symbol, arr);
+    }
+    const expectedBySymbol = new Map<string, ExtractedContract[]>();
+    for (const e of expectedContracts) {
+      const arr = expectedBySymbol.get(e.symbol) ?? [];
+      arr.push(e);
+      expectedBySymbol.set(e.symbol, arr);
+    }
 
-    for (const expected of expectedContracts) {
-      const actual = currentBySymbol.get(expected.symbol);
-      if (!actual) {
+    for (const [sym, expectedList] of expectedBySymbol.entries()) {
+      const actualList = currentBySymbol.get(sym);
+      if (!actualList || actualList.length < expectedList.length) {
         violations.push({
           code: "CONTRACT_REMOVED",
           path: relPath,
-          detail: `Locked symbol/contract "${expected.symbol}" was removed`,
+          detail: `Locked symbol/contract "${sym}" was removed`,
         });
         continue;
       }
-      if (actual.sha256 !== expected.sha256) {
+      if (actualList.length > expectedList.length) {
         violations.push({
           code: "CONTRACT_MODIFIED",
           path: relPath,
-          detail: `Contract for "${expected.symbol}" changed (expected ${expected.sha256.slice(0, 12)}, got ${actual.sha256.slice(0, 12)})`,
+          detail: `Duplicate/extra declaration for locked symbol "${sym}" (expected ${expectedList.length}, found ${actualList.length})`,
         });
+        continue;
       }
+      for (let idx = 0; idx < expectedList.length; idx++) {
+        const expected = expectedList[idx]!;
+        const actual = actualList[idx]!;
+        if (actual.sha256 !== expected.sha256) {
+          violations.push({
+            code: "CONTRACT_MODIFIED",
+            path: relPath,
+            detail: `Contract for "${sym}" changed (expected ${expected.sha256.slice(0, 12)}, got ${actual.sha256.slice(0, 12)})`,
+          });
+        }
+      }
+    }
+
+    // Detect newly added crate attributes (#![dialect(Rust)], etc.) that didn't exist at lock time
+    if (currentBySymbol.has("<crate>") && !expectedBySymbol.has("<crate>")) {
+      violations.push({
+        code: "CONTRACT_ADDED",
+        path: relPath,
+        detail: `Unapproved crate-level attributes added after lock`,
+      });
     }
   }
 
-  // 4. Check locked project/build manifests (antt-project.json, BUILD.bazel)
+  // 4. Check locked project/build manifests (antt-project.json, BUILD.bazel, etc.)
   for (const [relPath, expectedSha] of Object.entries(configFiles)) {
-    const fullPath = join(absRoot, relPath);
-    if (!existsSync(fullPath)) {
+    const fullPath = safeLockedPath(absRoot, relPath);
+    if (!fullPath) {
+      violations.push({
+        code: "PATH_TRAVERSAL",
+        path: relPath,
+        detail: `Locked project manifest path escapes crate root`,
+      });
+      continue;
+    }
+    if (!existsSync(fullPath) || lstatSync(fullPath).isSymbolicLink() || !lstatSync(fullPath).isFile()) {
       violations.push({
         code: "CONFIG_FILE_DELETED",
         path: relPath,
-        detail: `Locked project manifest was deleted`,
+        detail: `Locked project manifest was deleted or replaced with non-file`,
       });
       continue;
     }

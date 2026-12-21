@@ -187,6 +187,8 @@ pub fn clamp(x: u32, max_val: u32) -> u32
 
   test("maintains backward compatibility with legacy .clad-lock.json lacking configFiles", () => {
     const dir = makeTempCrate();
+    // Remove src/lib.rt so legacy AnTT-only lockfile (rtContracts: {}) matches the workspace
+    unlinkSync(join(dir, "src", "lib.rt"));
     const specSha = sha256File(join(dir, "specs", "Lib.antt"));
     const legacySpecFiles = { "specs/Lib.antt": specSha };
     const legacyHash = sha256Text(
@@ -274,5 +276,65 @@ pub fn clamp(x: u32, max_val: u32) -> u32
     expect(outcome.escalated).toBe(true);
     expect(capturedSecondPrompt).toContain("POLICY VIOLATION");
     expect(capturedSecondPrompt).toContain("antt-project.json");
+  });
+
+  test("blocks comment-spoofed/duplicate .rt contracts, signature weakening, unapproved .rt files, and path traversal", () => {
+    const dir = makeTempCrate();
+    const manifest = createSpecLock(dir);
+
+    // 1. Duplicate/spoofed function contract in comments + real weakening must be caught
+    writeFileSync(
+      join(dir, "src", "lib.rt"),
+      `#![targets("x86_64-linux")]
+
+/*
+#[total]
+pub fn clamp(x: u32, max_val: u32) -> u32
+    requires { max_val > 0 }
+    ensures bounded { result ≤ max_val }
+{ 0 }
+*/
+
+#[total]
+pub unsafe fn clamp(x: u32, max_val: u32) -> u32
+    requires { max_val > 0 }
+    ensures bounded { result ≤ max_val }
+{
+    0
+}
+`,
+      "utf8"
+    );
+    const unsafeCheck = verifySpecLock(dir, manifest);
+    expect(unsafeCheck.verified).toBe(false);
+    expect(
+      unsafeCheck.violations.some(
+        (v) => v.code === "CONTRACT_MODIFIED" && v.path === "src/lib.rt"
+      )
+    ).toBe(true);
+
+    // 2. Adding an unapproved .rt file under src/ must trigger RT_FILE_ADDED
+    writeFileSync(join(dir, "src", "sneaky.rt"), `pub fn backdoor() -> u32 { 42 }\n`, "utf8");
+    const addedCheck = verifySpecLock(dir, manifest);
+    expect(addedCheck.verified).toBe(false);
+    expect(
+      addedCheck.violations.some(
+        (v) => v.code === "RT_FILE_ADDED" && v.path === "src/sneaky.rt"
+      )
+    ).toBe(true);
+
+    // 3. Path traversal inside a tampered lockfile must trigger PATH_TRAVERSAL
+    const traversalManifest = {
+      ...manifest,
+      specFiles: {
+        ...manifest.specFiles,
+        "../outside.antt": "deadbeef",
+      },
+    };
+    const traversalCheck = verifySpecLock(dir, traversalManifest);
+    expect(traversalCheck.verified).toBe(false);
+    expect(
+      traversalCheck.violations.some((v) => v.code === "PATH_TRAVERSAL")
+    ).toBe(true);
   });
 });

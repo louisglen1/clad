@@ -6,7 +6,7 @@ branding:
 
 inputs:
   crate-dir:
-    description: "Path to the Rattle/AnTT crate directory to verify (relative to repository workspace or absolute)"
+    description: "Path to the Rattle/AnTT crate directory to verify (relative to repository workspace)"
     required: false
     default: "."
   mutate:
@@ -68,15 +68,36 @@ runs:
       env:
         CLAD_DOCKER_IMAGE: ${{ inputs.rattle-docker-image }}
         CLAD_ANTT_BIN: ${{ inputs.antt-bin }}
+        INPUT_CRATE_DIR: ${{ inputs.crate-dir }}
+        INPUT_MUTATE: ${{ inputs.mutate }}
+        INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+        INPUT_REQUIRE_SPEC_LOCK: ${{ inputs.require-spec-lock }}
+        INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        CLAD_ACTION_PATH: ${{ github.action_path }}
+        CLAD_WORKSPACE: ${{ github.workspace }}
       run: |
         set +e
-        CRATE_DIR_ABS=$(bun -e 'const path = require("node:path"); console.log(path.resolve(process.argv[1], process.argv[2]));' "${{ github.workspace }}" "${{ inputs.crate-dir }}")
+        CRATE_DIR_ABS=$(bun -e '
+          const path = require("node:path");
+          const ws = path.resolve(process.env.CLAD_WORKSPACE || ".");
+          const target = path.resolve(ws, process.env.INPUT_CRATE_DIR || ".");
+          if (target !== ws && !target.startsWith(ws + path.sep)) {
+            console.error("crate-dir escapes GITHUB_WORKSPACE");
+            process.exit(2);
+          }
+          console.log(target);
+        ')
+        if [ $? -ne 0 ] || [ -z "${CRATE_DIR_ABS}" ]; then
+          echo "Invalid crate-dir input" >&2
+          exit 2
+        fi
 
         FLAGS=()
-        if [ "${{ inputs.mutate }}" = "true" ]; then
-          FLAGS+=(--mutate --max "${{ inputs.max-mutants }}" --concurrency "${{ inputs.concurrency }}")
+        if [ "${INPUT_MUTATE}" = "true" ]; then
+          FLAGS+=(--mutate --max "${INPUT_MAX_MUTANTS}" --concurrency "${INPUT_CONCURRENCY}")
         fi
-        if [ "${{ inputs.require-spec-lock }}" != "true" ]; then
+        if [ "${INPUT_REQUIRE_SPEC_LOCK}" != "true" ]; then
           FLAGS+=(--no-require-lock)
         fi
 
@@ -84,26 +105,41 @@ runs:
         RECEIPT_JSON="${RUNNER_TEMP}/clad-receipt.json"
 
         # Single deterministic pass emitting JSON; format Markdown directly from JSON
-        bun "${{ github.action_path }}/src/cli.ts" verify "${CRATE_DIR_ABS}" "${FLAGS[@]}" --json > "${RECEIPT_JSON}"
+        bun "${CLAD_ACTION_PATH}/src/cli.ts" verify "${CRATE_DIR_ABS}" "${FLAGS[@]}" --json > "${RECEIPT_JSON}"
         EXIT_CODE=$?
 
-        bun --cwd "${{ github.action_path }}" -e '
+        bun --cwd "${CLAD_ACTION_PATH}" -e '
           const fs = require("node:fs");
           const { formatReceiptMarkdown } = require("./src/core/receipt.ts");
           const receipt = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
           fs.writeFileSync(process.argv[2], formatReceiptMarkdown(receipt), "utf8");
-        ' "${RECEIPT_JSON}" "${RECEIPT_MD}" || cp "${RECEIPT_JSON}" "${RECEIPT_MD}"
+        ' "${RECEIPT_JSON}" "${RECEIPT_MD}" || echo "Failed to format clad verification receipt." > "${RECEIPT_MD}"
 
-        VERDICT=$(bun -e 'const fs = require("node:fs"); try { console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).overallVerdict ?? "FAILED"); } catch { console.log("FAILED"); }' "${RECEIPT_JSON}")
-        MUT_STATUS=$(bun -e 'const fs = require("node:fs"); try { console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).mutationCoverage?.status ?? "none"); } catch { console.log("none"); }' "${RECEIPT_JSON}")
+        VERDICT=$(bun -e '
+          const fs = require("node:fs");
+          const allowed = new Set(["VERIFIED", "VERIFIED_WITH_TCB_NOTES", "WEAK_SPEC", "FAILED", "BLOCKED"]);
+          try {
+            const v = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).overallVerdict;
+            console.log(allowed.has(v) ? v : "FAILED");
+          } catch { console.log("FAILED"); }
+        ' "${RECEIPT_JSON}")
+
+        MUT_STATUS=$(bun -e '
+          const fs = require("node:fs");
+          const allowed = new Set(["STRONG_SPEC", "WEAK_SPEC_DETECTED", "NO_MUTANTS", "BASELINE_FAILED"]);
+          try {
+            const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).mutationCoverage?.status;
+            console.log(allowed.has(s) ? s : "none");
+          } catch { console.log("none"); }
+        ' "${RECEIPT_JSON}")
 
         cat "${RECEIPT_MD}" >> "${GITHUB_STEP_SUMMARY}"
         echo "verdict=${VERDICT}" >> "${GITHUB_OUTPUT}"
         echo "mutation_status=${MUT_STATUS}" >> "${GITHUB_OUTPUT}"
         echo "receipt_path=${RECEIPT_MD}" >> "${GITHUB_OUTPUT}"
 
-        if [ "${{ inputs.post-pr-comment }}" = "true" ] && [ -n "${GITHUB_EVENT_PATH}" ]; then
-          PR_NUM=$(bun -e 'const fs = require("node:fs"); const e = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); console.log(e.pull_request?.number ?? "");' "${GITHUB_EVENT_PATH}")
+        if [ "${INPUT_POST_PR_COMMENT}" = "true" ] && [ -n "${GITHUB_EVENT_PATH}" ]; then
+          PR_NUM=$(bun -e 'const fs = require("node:fs"); const e = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const n = Number(e.pull_request?.number); console.log(Number.isInteger(n) && n > 0 ? String(n) : "");' "${GITHUB_EVENT_PATH}")
           if [ -n "${PR_NUM}" ] && command -v gh >/dev/null 2>&1; then
             gh pr comment "${PR_NUM}" --body-file "${RECEIPT_MD}" || true
           fi

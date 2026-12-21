@@ -72,9 +72,12 @@ describe("Multi-provider LLM routing and fork skill injection", () => {
     }
   });
 
-  const skipLocalForkInCi = process.env.CI === "true" && !loadConfig().rattleRepoPath;
+  const skipLocalSkills = (() => {
+    const skills = loadForkSkills(loadConfig());
+    return !skills.antt || !skills.rattle;
+  })();
 
-  test.skipIf(skipLocalForkInCi)(
+  test.skipIf(skipLocalSkills)(
     "loads real Rattle and AnTT SKILL.md files from local fork",
     () => {
     const config = loadConfig();

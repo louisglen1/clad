@@ -1,9 +1,11 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  statSync,
+  realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -106,12 +108,30 @@ export interface OrchestratorOptions {
   maxCharsPerSkill?: number;
 }
 
-/** Validates a relative file write path stays strictly inside `crateDir`. */
+/** Validates a relative file write path stays strictly inside `crateDir` (including across symlinks). */
 function safeResolveInside(crateDir: string, relPath: string): string {
-  const absRoot = resolve(crateDir);
+  const absRoot = existsSync(resolve(crateDir))
+    ? realpathSync(resolve(crateDir))
+    : resolve(crateDir);
   const target = resolve(absRoot, relPath);
-  if (!target.startsWith(absRoot + "/") && target !== absRoot) {
+  if (!target.startsWith(absRoot + "/")) {
     throw new Error(`Path traversal rejected: "${relPath}" escapes crate root`);
+  }
+  // Check deepest existing ancestor against realpath to prevent symlink escapes
+  let probe = target;
+  while (!existsSync(probe) && probe !== absRoot) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (existsSync(probe)) {
+    const realProbe = realpathSync(probe);
+    if (realProbe !== absRoot && !realProbe.startsWith(absRoot + "/")) {
+      throw new Error(`Symlink escape rejected: "${relPath}" resolves outside crate root`);
+    }
+    if (probe === target && lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Symlink write rejected: "${relPath}" is a symbolic link`);
+    }
   }
   return target;
 }
@@ -127,12 +147,19 @@ function snapshotCrateFiles(crateDir: string): Record<string, string> {
         entry === ".git" ||
         entry === "node_modules" ||
         entry === ".memorygraph" ||
-        entry === "target"
+        entry === "target" ||
+        entry.startsWith("bazel-")
       ) {
         continue;
       }
       const full = join(dir, entry);
-      const st = statSync(full);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         walk(full);
       } else if (
@@ -141,6 +168,8 @@ function snapshotCrateFiles(crateDir: string): Record<string, string> {
           full.endsWith(".rs") ||
           full.endsWith(".antt") ||
           full.endsWith("BUILD.bazel") ||
+          full.endsWith(".bzl") ||
+          full.endsWith(".bazelrc") ||
           full.endsWith("antt-project.json"))
       ) {
         out[relative(absRoot, full)] = readFileSync(full, "utf8");
@@ -151,11 +180,17 @@ function snapshotCrateFiles(crateDir: string): Record<string, string> {
   return out;
 }
 
-/** Verifies unit dependencies form a valid bottom-up order (no cycles or missing deps). */
+/** Verifies unit dependencies form a valid bottom-up order (no cycles, duplicates, or missing deps). */
 export function validatePlanDag(plan: ModulePlan): string[] {
   const errors: string[] = [];
   const seen = new Set<string>();
-  const allIds = new Set(plan.units.map((u) => u.id));
+  const allIds = new Set<string>();
+  for (const u of plan.units) {
+    if (allIds.has(u.id)) {
+      errors.push(`Duplicate unit id "${u.id}"`);
+    }
+    allIds.add(u.id);
+  }
 
   for (const unit of plan.units) {
     for (const dep of unit.dependencies) {
@@ -371,14 +406,18 @@ export class CentralOrchestrator {
         };
       }
 
-      // Guardrail 1: Block direct writes to `specs/`, lock files, or locked project manifests
-      const lockedConfigPaths = new Set(Object.keys(manifest.configFiles ?? {}));
-      const absCrateRoot = resolve(crateDir);
+      // Guardrail 1: Block direct writes to `specs/`, lock files, or locked project manifests (case-insensitive for APFS/Windows safety)
+      const lockedConfigPaths = new Set(
+        Object.keys(manifest.configFiles ?? {}).map((p) => p.toLowerCase())
+      );
+      const absCrateRoot = existsSync(resolve(crateDir))
+        ? realpathSync(resolve(crateDir))
+        : resolve(crateDir);
       const forbiddenWrite = data.files.find((f) => {
         const normRel = relative(
           absCrateRoot,
           safeResolveInside(crateDir, f.path)
-        );
+        ).toLowerCase();
         return (
           normRel.startsWith("specs/") ||
           normRel === ".clad-lock.json" ||
@@ -394,14 +433,26 @@ export class CentralOrchestrator {
         continue;
       }
 
-      // Snapshot previous file contents for rollback if Spec-Lock fails
+      // Snapshot previous file contents (preserving only first snapshot per path) for full rollback
       const backups = new Map<string, string | null>();
+      const rollbackWrites = () => {
+        for (const [dest, prev] of backups.entries()) {
+          if (prev !== null) {
+            writeFileSync(dest, prev, "utf8");
+          } else if (existsSync(dest)) {
+            rmSync(dest, { force: true });
+          }
+        }
+      };
+
       for (const file of data.files) {
         const dest = safeResolveInside(crateDir, file.path);
-        try {
-          backups.set(dest, readFileSync(dest, "utf8"));
-        } catch {
-          backups.set(dest, null);
+        if (!backups.has(dest)) {
+          try {
+            backups.set(dest, readFileSync(dest, "utf8"));
+          } catch {
+            backups.set(dest, null);
+          }
         }
         mkdirSync(dirname(dest), { recursive: true });
         writeFileSync(dest, file.content, "utf8");
@@ -410,18 +461,17 @@ export class CentralOrchestrator {
       // Guardrail 2: Cryptographic Spec-Lock verification
       const lockCheck = verifySpecLock(crateDir, manifest);
       if (!lockCheck.verified) {
-        for (const [dest, prev] of backups.entries()) {
-          if (prev !== null) writeFileSync(dest, prev, "utf8");
-        }
+        rollbackWrites();
         lastDiagnostics = lockCheck.violations.map(
           (v) => `SPEC-LOCK VIOLATION [${v.code}] ${v.path}: ${v.detail}`
         );
         continue;
       }
 
-      // Guardrail 3: Static anti-cheat check
+      // Guardrail 3: Static anti-cheat check (roll back offending files on violation)
       const surface = scanCrateSecuritySurface(crateDir);
       if (surface.antiCheatViolations.length > 0) {
+        rollbackWrites();
         lastDiagnostics = surface.antiCheatViolations.map(
           (v) =>
             `ANTI-CHEAT VIOLATION [${v.rule}] ${v.file}:${v.line}: ${v.snippet}`
@@ -464,6 +514,12 @@ export class CentralOrchestrator {
           lastDiagnostics = build.diagnostics;
         } else {
           const anttEdits = data.files.filter((f) => f.path.endsWith(".antt"));
+          if (anttEdits.length === 0) {
+            lastDiagnostics = [
+              `No full Rattle backend is configured and no .antt proof files were submitted for unit "${unit.id}".`,
+            ];
+            continue;
+          }
           let allPassed = true;
           const diags: string[] = [];
           for (const f of anttEdits) {
@@ -528,7 +584,14 @@ export class CentralOrchestrator {
       SecurityReviewReportSchema
     );
     this.trackUsage(usage);
-    return data;
+    // Deterministically enforce severity policy regardless of LLM-reported `passed` boolean
+    const hasBlockingFinding = data.findings.some(
+      (f) => f.severity === "critical" || f.severity === "high"
+    );
+    return {
+      ...data,
+      passed: data.passed && !hasBlockingFinding,
+    };
   }
 
   /** Step 6: Deterministic Independent Verifier & Receipt generation. */

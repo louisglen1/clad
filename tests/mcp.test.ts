@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type HarnessConfig } from "../src/core/config.ts";
+import { loadForkSkills } from "../src/core/skills.ts";
 import { unlockSpecsWritable } from "../src/core/spec-lock.ts";
 import { createCladMcpServer } from "../src/mcp/server.ts";
 import { PLANNER_SYSTEM_PROMPT } from "../src/orchestrator/prompts.ts";
@@ -51,7 +52,12 @@ function getTextContent(result: unknown): string {
   return first?.text ?? "";
 }
 
-const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+const skipLiveAntt =
+  !loadConfig().anttBinPath && process.env.CLAD_REQUIRE_LIVE_ANTT !== "true";
+const skipLocalSkills = (() => {
+  const skills = loadForkSkills(loadConfig());
+  return !skills.antt || !skills.rattle;
+})();
 
 describe("clad MCP server UX & workflow tools", () => {
   test("lists new tools and clad_doctor includes guidance referencing clad_get_skill", async () => {
@@ -81,7 +87,7 @@ describe("clad MCP server UX & workflow tools", () => {
     }
   });
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLocalSkills)(
     "clad_get_skill returns full AnTT and Rattle SKILL.md and supports maxChars truncation",
     async () => {
       const config = loadConfig();
@@ -110,7 +116,7 @@ describe("clad MCP server UX & workflow tools", () => {
     }
   );
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "clad_init_crate scaffolds a canonical layout that passes live antt check, lock, and mutation receipt",
     async () => {
       const config = loadConfig();
@@ -179,7 +185,7 @@ describe("clad MCP server UX & workflow tools", () => {
     }
   );
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "clad_check_antt supports opt-in allowHoles while clad_verify_and_receipt rejects holes; clad_antt_info returns JSON",
     async () => {
       const config = loadConfig();

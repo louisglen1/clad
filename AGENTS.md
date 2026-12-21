@@ -2,7 +2,7 @@
 
 Iron-clad multi-agent verification harness, Spec Mutation Tester, and MCP server for formally verified AI-generated code (Rattle & AnTT first, verifier-agnostic brand).
 
-`clad` is kept cleanly separate from our maintained Rattle fork (`rattle-clad`, currently at `/Users/louisglen/Projects/rattle`) and supports any Rattle fork or prebuilt binary as an external toolchain dependency.
+`clad` is kept cleanly separate from any local Rattle fork (configured via `$CLAD_RATTLE_REPO`, `~/Projects/rattle-clad`, or `~/Projects/rattle`) and supports any Rattle fork or prebuilt binary as an external toolchain dependency.
 
 ## Architecture Map
 
@@ -38,9 +38,9 @@ bun run bench run --models mock:reference  # Offline self-test of all tasks + hi
 
 ---
 
-## Memory Protocol (Project-Scoped MemoryGraph)
+## Memory Protocol (Optional Maintainer-Local MemoryGraph)
 
-This repository uses a **project-scoped** MemoryGraph instance (`./mg`) backed by **FalkorDBLite** (`.memorygraph/clad.falkor`).
+When working in a local maintainer environment where `.memorygraph/tool/` is installed, this repository uses a **project-scoped** MemoryGraph instance (`./mg`) backed by **FalkorDBLite** (`.memorygraph/clad.falkor`). External contributors without `./mg` installed can ignore this section; portable knowledge snapshots live in `.memorygraph/snapshot.json`.
 
 Always invoke `./mg` from the repository root (do **not** write to `~/.memorygraph/`).
 

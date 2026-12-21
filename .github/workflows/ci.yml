@@ -113,6 +113,7 @@ jobs:
         env:
           CLAD_RATTLE_REPO: ${{ steps.rattle.outputs.rattle_dir }}
           CLAD_ANTT_BIN: ${{ steps.rattle.outputs.rattle_dir }}/antt/target/release/antt
+          CLAD_REQUIRE_LIVE_ANTT: "true"
         run: bun test
 
       - name: Run full 21-trial benchmark self-test (mcp + plain_rust + plain_ts)

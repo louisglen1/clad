@@ -6,6 +6,7 @@ import { loadConfig } from "../src/core/config.ts";
 import {
   inspectToolchain,
   runAnttCheck,
+  runAnttInfoJson,
   scanCrateSecuritySurface,
 } from "../src/core/toolchain.ts";
 
@@ -63,9 +64,49 @@ describe("Toolchain anti-cheat & live AnTT verification", () => {
     );
   });
 
-  const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+  test("catches multiline proved=False, unsafe fn, named holes, malformed antt-project.json, and info flag injection", () => {
+    const dir = makeTempDir();
+    mkdirSync(join(dir, "src"), { recursive: true });
 
-  test.skipIf(skipLiveAnttInCi)(
+    writeFileSync(
+      join(dir, "BUILD.bazel"),
+      `rattle_library(\n  name = "sneaky",\n  proved =\n    False,\n)\n`,
+      "utf8"
+    );
+    writeFileSync(join(dir, "antt-project.json"), `{ invalid json`, "utf8");
+    writeFileSync(
+      join(dir, "src", "lib.rt"),
+      `pub unsafe fn raw_ptr_op() {}\n`,
+      "utf8"
+    );
+    writeFileSync(
+      join(dir, "src", "Proof.antt"),
+      `f : Unit → Unit\nf x = ?todo_hole\n`,
+      "utf8"
+    );
+
+    const surface = scanCrateSecuritySurface(dir);
+    expect(surface.antiCheatViolations.some((v) => v.rule === "PROVED_FALSE")).toBe(true);
+    expect(surface.antiCheatViolations.some((v) => v.rule === "EXPLICIT_HOLE_MARKER")).toBe(true);
+    expect(
+      surface.antiCheatViolations.some(
+        (v) => v.file === "antt-project.json" && v.snippet.includes("Malformed JSON")
+      )
+    ).toBe(true);
+    expect(surface.tcbItems.some((t) => t.category === "unsafe_block")).toBe(true);
+
+    const config = loadConfig();
+    if (config.anttBinPath) {
+      const badInfo = runAnttInfoJson(config, "--help");
+      expect(badInfo.ok).toBe(false);
+      expect(badInfo.raw).toContain("Invalid targetSpec");
+    }
+  });
+
+  const skipLiveAntt =
+    !loadConfig().anttBinPath && process.env.CLAD_REQUIRE_LIVE_ANTT !== "true";
+
+  test.skipIf(skipLiveAntt)(
     "runs live antt check --no-cache on valid and invalid AnTT proofs",
     () => {
     const config = loadConfig();

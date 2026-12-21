@@ -210,7 +210,9 @@ export function bootstrapRustDialectCrate(
   crateNameOverride?: string
 ): BootstrapCrateResult {
   const analysis = analyzeRustSource(rustFilePath);
-  const crateName = crateNameOverride ?? analysis.suggestedCrateName;
+  const crateName = crateNameOverride
+    ? sanitizeCrateName(crateNameOverride)
+    : analysis.suggestedCrateName;
   const absOut = resolve(outDir);
   const originalSource = readFileSync(analysis.sourcePath, "utf8");
 

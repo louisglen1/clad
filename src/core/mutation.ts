@@ -1,11 +1,11 @@
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,7 +54,13 @@ function walkFiles(dir: string): string[] {
       continue;
     }
     const full = join(dir, entry);
-    const st = statSync(full);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       out.push(...walkFiles(full));
     } else if (st.isFile()) {
@@ -249,10 +255,15 @@ function splitAnttEquation(
 
 interface AnttElimArm {
   lineIdx: number;
+  blockId: number;
   pattern: string;
   lhsPrefix: string;
   rhs: string;
   isNullaryLeaf: boolean;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
@@ -261,7 +272,11 @@ interface AnttElimArm {
  *   `| Approve ↦ Rejected`
  * Rejects cubical partial faces (`[ i = 0 ↦ a ]`) and multi-line nested `elim` headers.
  */
-function splitAnttElimArm(line: string, lineIdx: number): AnttElimArm | null {
+function splitAnttElimArm(
+  line: string,
+  lineIdx: number,
+  blockId: number
+): AnttElimArm | null {
   const trimmed = line.trim();
   if (!trimmed || trimmed.startsWith("--")) return null;
 
@@ -291,6 +306,7 @@ function splitAnttElimArm(line: string, lineIdx: number): AnttElimArm | null {
 
   return {
     lineIdx,
+    blockId,
     pattern,
     lhsPrefix,
     rhs,
@@ -380,7 +396,7 @@ export function generateCandidateMutants(
         rhs: string
       ) => {
         for (const [ctor, alt] of siblingMap.entries()) {
-          const re = new RegExp(`\\b${ctor}\\b`);
+          const re = new RegExp(`\\b${escapeRegExp(ctor)}\\b`);
           if (re.test(rhs)) {
             pushAnttMutantOnLine(
               lineIdx,
@@ -452,12 +468,14 @@ export function generateCandidateMutants(
         }
       };
 
+      let currentBlockId = 0;
       for (let i = 0; i < lines.length; i++) {
         if (candidates.length >= maxMutants) break;
         const line = lines[i]!;
 
         // Track enclosing top-level declaration symbol so elim arms inside proof terms are skipped
         if (line.length > 0 && !/^\s/.test(line)) {
+          currentBlockId++;
           const declSig = line.match(
             /^(?:(?:unfoldable|abbrev|pub(?:\([^)]*\))?)\s+)*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:\{[^}]*\}\s*)*:/
           );
@@ -471,6 +489,7 @@ export function generateCandidateMutants(
         const eq = splitAnttEquation(line);
         if (eq) {
           currentDeclSym = eq.fnName;
+          currentBlockId++;
           if (!proofSymbols.has(eq.fnName) && eq.rhs.trim() !== "refl") {
             applyAnttRhsMutations(i, line, eq.lhsPrefix, eq.rhs);
           }
@@ -479,7 +498,10 @@ export function generateCandidateMutants(
 
         // Mutate indented `elim` branch RHS expressions (`[ Pat ↦ expr` / `| Pat ↦ expr`)
         if (currentDeclSym && proofSymbols.has(currentDeclSym)) continue;
-        const arm = splitAnttElimArm(line, i);
+        if (/\belim\b/.test(line) || line.trim() === "]" || line.trim() === "") {
+          currentBlockId++;
+        }
+        const arm = splitAnttElimArm(line, i, currentBlockId);
         if (!arm || arm.rhs.trim() === "refl") continue;
 
         if (arm.isNullaryLeaf) {
@@ -488,12 +510,16 @@ export function generateCandidateMutants(
         applyAnttRhsMutations(i, line, arm.lhsPrefix, arm.rhs);
       }
 
-      // Swap adjacent nullary leaf `elim` arms whose RHS differs (catches unverified Rejected/fallback arms!)
+      // Swap adjacent nullary leaf `elim` arms within the SAME elim block
       for (let k = 0; k + 1 < nullaryLeafArms.length; k++) {
         if (candidates.length >= maxMutants) break;
         const a = nullaryLeafArms[k]!;
         const b = nullaryLeafArms[k + 1]!;
-        if (b.lineIdx - a.lineIdx <= 2 && a.rhs.trim() !== b.rhs.trim()) {
+        if (
+          a.blockId === b.blockId &&
+          b.lineIdx - a.lineIdx <= 2 &&
+          a.rhs.trim() !== b.rhs.trim()
+        ) {
           const origA = lines[a.lineIdx]!;
           const leadingSpaceA = a.rhs.match(/^\s*/)?.[0] ?? " ";
           pushAnttMutantOnLine(
@@ -553,17 +579,45 @@ export function generateCandidateMutants(
         }
       }
 
+      let contractBraceDepth = 0;
+      let typeDefBraceDepth = 0;
       for (let i = 0; i < lines.length; i++) {
         if (candidates.length >= maxMutants) break;
         const line = lines[i]!;
         const trimmed = line.trim();
+        const openBraces = (line.match(/\{/g) ?? []).length;
+        const closeBraces = (line.match(/\}/g) ?? []).length;
+
+        // Track multi-line requires/ensures/ghost contract blocks so inner lines are NEVER mutated
+        if (contractBraceDepth > 0) {
+          contractBraceDepth = Math.max(0, contractBraceDepth + openBraces - closeBraces);
+          continue;
+        }
+        if (/\b(requires|ensures|ghost)\b/.test(trimmed)) {
+          if (openBraces > closeBraces) {
+            contractBraceDepth = openBraces - closeBraces;
+          }
+          continue;
+        }
+
+        // Track struct/enum/trait type definitions so field type annotations are never mutated
+        if (typeDefBraceDepth > 0) {
+          typeDefBraceDepth = Math.max(0, typeDefBraceDepth + openBraces - closeBraces);
+          continue;
+        }
+        if (/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\b/.test(line)) {
+          if (openBraces > closeBraces) {
+            typeDefBraceDepth = openBraces - closeBraces;
+          }
+          continue;
+        }
+
         if (
           !trimmed ||
           trimmed.startsWith("//") ||
           trimmed.startsWith("#[") ||
           trimmed.startsWith("#![") ||
-          /\b(requires|ensures|ghost)\b/.test(trimmed) ||
-          /^\s*(pub\s+)?fn\b/.test(line)
+          /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b/.test(line)
         ) {
           continue;
         }
@@ -621,7 +675,13 @@ export function generateCandidateMutants(
         const fieldInit = line.match(
           /^(\s*[a-z_][a-z0-9_]*\s*:\s*)(?!0\b)([^,{}\n]+)(,\s*)$/
         );
-        if (fieldInit && !fieldInit[2]!.includes("fn ")) {
+        if (
+          fieldInit &&
+          !fieldInit[2]!.includes("fn ") &&
+          !/^(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool|str|String|Vec|Option|Result)\b/.test(
+            fieldInit[2]!.trim()
+          )
+        ) {
           pushIfChanged("state_zeroing", `${fieldInit[1]}0${fieldInit[3]}`);
         }
 
@@ -656,7 +716,15 @@ async function runSubprocessAsync(
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(cmd, {
     cwd: options.cwd,
-    env: { ...process.env, ...options.env, TERM: "dumb" },
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      TMPDIR: process.env.TMPDIR,
+      USER: process.env.USER,
+      LANG: process.env.LANG,
+      TERM: "dumb",
+      ...options.env,
+    },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -774,23 +842,36 @@ async function verifySnapshotDirAsync(
 
 function prepareMutantSandbox(absRoot: string, mutant: CandidateMutant): string {
   const sandbox = mkdtempSync(join(tmpdir(), "clad-mutant-"));
-  cpSync(absRoot, sandbox, {
-    recursive: true,
-    filter: (src) => {
-      const base = src.split("/").pop() ?? "";
-      return (
-        base !== ".git" &&
-        base !== "node_modules" &&
-        base !== ".memorygraph" &&
-        base !== "target"
-      );
-    },
-  });
-  const targetPath = join(sandbox, mutant.relFile);
-  const lines = readFileSync(targetPath, "utf8").split("\n");
-  lines[mutant.line - 1] = mutant.mutatedLine;
-  writeFileSync(targetPath, lines.join("\n"), "utf8");
-  return sandbox;
+  try {
+    cpSync(absRoot, sandbox, {
+      recursive: true,
+      filter: (src) => {
+        const base = src.split("/").pop() ?? "";
+        if (
+          base === ".git" ||
+          base === "node_modules" ||
+          base === ".memorygraph" ||
+          base === "target" ||
+          base.startsWith("bazel-")
+        ) {
+          return false;
+        }
+        try {
+          return !lstatSync(src).isSymbolicLink();
+        } catch {
+          return false;
+        }
+      },
+    });
+    const targetPath = join(sandbox, mutant.relFile);
+    const lines = readFileSync(targetPath, "utf8").split("\n");
+    lines[mutant.line - 1] = mutant.mutatedLine;
+    writeFileSync(targetPath, lines.join("\n"), "utf8");
+    return sandbox;
+  } catch (err) {
+    rmSync(sandbox, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 function summarizeReport(
@@ -843,6 +924,7 @@ export function runSpecMutationSuite(
     return {
       crateDir: absRoot,
       baselinePassed: false,
+      baselineDiagnostic: baseline.diagnostic ?? null,
       status: "BASELINE_FAILED",
       totalMutants: 0,
       killed: 0,
@@ -910,6 +992,7 @@ export async function runSpecMutationSuiteAsync(
     return {
       crateDir: absRoot,
       baselinePassed: false,
+      baselineDiagnostic: baseline.diagnostic ?? null,
       status: "BASELINE_FAILED",
       totalMutants: 0,
       killed: 0,
@@ -997,7 +1080,7 @@ export function formatMutationMarkdown(report: MutationReport): string {
   } else if (report.status === "BASELINE_FAILED") {
     lines.push(
       ``,
-      `> **BASELINE FAILED:** Crate failed verification before mutation testing could run.`
+      `> **BASELINE FAILED:** ${report.baselineDiagnostic ?? "Crate failed verification before mutation testing could run."}`
     );
   }
 

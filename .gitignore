@@ -1,8 +1,12 @@
 node_modules/
 dist/
+coverage/
+bench/results/
 .env
 .env.local
 .DS_Store
+*.log
+.*.bun-build
 
 # Project-scoped MemoryGraph runtime artifacts (portable snapshots tracked in .memorygraph/snapshot.json)
 .memorygraph/tool/

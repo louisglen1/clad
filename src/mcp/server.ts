@@ -96,7 +96,7 @@ const InitCrateArgs = z.object({
 
 const LockSpecsArgs = z.object({
   crateDir: z.string().min(1),
-  approvedBy: z.string().default("human"),
+  approvedBy: z.string().default("mcp-caller"),
   makeSpecsReadOnly: z.boolean().default(true),
 });
 
@@ -116,8 +116,8 @@ const AnttInfoArgs = z.object({
 
 const MutateSpecsArgs = z.object({
   crateDir: z.string().min(1),
-  maxMutants: z.number().int().positive().default(25),
-  concurrency: z.number().int().positive().default(4),
+  maxMutants: z.number().int().positive().max(100).default(25),
+  concurrency: z.number().int().positive().max(16).default(4),
   format: z.enum(["json", "markdown"]).default("markdown"),
 });
 
@@ -125,8 +125,8 @@ const VerifyReceiptArgs = z.object({
   crateDir: z.string().min(1),
   requireSpecLock: z.boolean().default(true),
   runMutationChecks: z.boolean().default(false),
-  maxMutants: z.number().int().positive().default(25),
-  concurrency: z.number().int().positive().default(4),
+  maxMutants: z.number().int().positive().max(100).default(25),
+  concurrency: z.number().int().positive().max(16).default(4),
   format: z.enum(["json", "markdown"]).default("markdown"),
 });
 
@@ -204,12 +204,12 @@ export function createCladMcpServer(
       {
         name: "clad_lock_specs",
         description:
-          "Cryptographically lock specs/*.antt, project manifests (antt-project.json, BUILD.bazel), and .rt contract clauses (requires/ensures/ghost) in .clad-lock.json after human sign-off to prevent spec-gaming.",
+          "SHA-256 lock specs/**/*.antt, project manifests (antt-project.json, BUILD.bazel), and .rt contract clauses in .clad-lock.json after human sign-off. Host clients should require human confirmation before invoking.",
         inputSchema: {
           type: "object",
           properties: {
             crateDir: { type: "string", description: "Absolute path to the crate" },
-            approvedBy: { type: "string", default: "human" },
+            approvedBy: { type: "string", default: "mcp-caller" },
             makeSpecsReadOnly: { type: "boolean", default: true },
           },
           required: ["crateDir"],
@@ -344,10 +344,16 @@ export function createCladMcpServer(
     const { name, arguments: rawArgs } = request.params;
     const args = rawArgs ?? {};
 
-    switch (name) {
+    try {
+      switch (name) {
       case "clad_doctor": {
         const status = inspectToolchain(config);
         const guidance: string[] = [];
+        if (status.mode === "unavailable") {
+          guidance.push(
+            `No antt or rattle binary was discovered. Build antt from https://github.com/anthropics/rattle (cargo build --release -p antt --bin antt) and set CLAD_ANTT_BIN or CLAD_RATTLE_REPO.`
+          );
+        }
         if (status.skillsAvailable.length > 0) {
           guidance.push(
             `Call clad_get_skill({ name: "antt" }) or clad_get_skill({ name: "rattle" }) to read the discovered SKILL.md reference guides (${status.skillsAvailable.join(", ")}).`
@@ -561,6 +567,17 @@ export function createCladMcpServer(
           isError: true,
           content: [{ type: "text", text: `Unknown tool: ${name}` }],
         };
+      }
+    } catch (err) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: err instanceof Error ? err.message : String(err),
+          },
+        ],
+      };
     }
   });
 

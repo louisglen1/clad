@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { HarnessConfig } from "./config.ts";
 import {
@@ -32,12 +32,19 @@ function collectByExt(crateDir: string, exts: string[]): string[] {
         entry === ".git" ||
         entry === "node_modules" ||
         entry === ".memorygraph" ||
-        entry === "target"
+        entry === "target" ||
+        entry.startsWith("bazel-")
       ) {
         continue;
       }
       const full = join(dir, entry);
-      const st = statSync(full);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) walk(full);
       else if (st.isFile() && exts.some((e) => full.endsWith(e))) {
         found.push(full);

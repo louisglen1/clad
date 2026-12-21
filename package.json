@@ -3,6 +3,35 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "description": "Iron-clad open-source verification harness, spec mutation tester, and MCP server for formally verified AI-generated code (Rattle & AnTT)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/louisglen1/clad.git"
+  },
+  "homepage": "https://github.com/louisglen1/clad#readme",
+  "bugs": {
+    "url": "https://github.com/louisglen1/clad/issues"
+  },
+  "keywords": [
+    "formal-verification",
+    "mutation-testing",
+    "mcp",
+    "rattle",
+    "antt",
+    "ai-agents",
+    "security",
+    "rust",
+    "spec-lock"
+  ],
+  "files": [
+    "src/",
+    "bench/",
+    "examples/",
+    "action.yml",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md"
+  ],
   "type": "module",
   "main": "src/index.ts",
   "bin": {

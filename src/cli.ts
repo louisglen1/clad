@@ -112,6 +112,10 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
+  if (cmd === "--version" || cmd === "-v") {
+    console.log("clad v0.1.0");
+    return;
+  }
 
   switch (cmd) {
     case "doctor": {
@@ -330,19 +334,21 @@ async function main(): Promise<void> {
     }
 
     case "lock": {
-      const crateDir = args[1];
+      const rest = args.slice(1);
+      const crateDir = collectPositionalArgs(rest, new Set())[0];
       if (!crateDir) {
         console.error("Usage: clad lock <crateDir> [--readonly]");
         process.exit(1);
       }
-      const makeSpecsReadOnly = args.includes("--readonly");
+      const makeSpecsReadOnly = rest.includes("--readonly");
       const manifest = createSpecLock(crateDir, { makeSpecsReadOnly });
       console.log(JSON.stringify(manifest, null, 2));
       return;
     }
 
     case "unlock": {
-      const crateDir = args[1];
+      const rest = args.slice(1);
+      const crateDir = collectPositionalArgs(rest, new Set())[0];
       if (!crateDir) {
         console.error("Usage: clad unlock <crateDir>");
         process.exit(1);
@@ -353,27 +359,33 @@ async function main(): Promise<void> {
     }
 
     case "check": {
-      const target = args[1];
+      const rest = args.slice(1);
+      const target = collectPositionalArgs(rest, new Set())[0];
       if (!target) {
-        console.error("Usage: clad check <path.antt>");
+        console.error("Usage: clad check <path.antt> [--allow-holes]");
         process.exit(1);
       }
-      const res = runAnttCheck(config, target, { noCache: true });
+      const allowHoles = rest.includes("--allow-holes");
+      const res = runAnttCheck(config, target, { noCache: true, allowHoles });
       console.log(JSON.stringify(res, null, 2));
       process.exit(res.passed ? 0 : 1);
     }
 
     case "mutate": {
-      const crateDir = args[1];
+      const rest = args.slice(1);
+      const crateDir = collectPositionalArgs(
+        rest,
+        new Set(["--max", "--concurrency"])
+      )[0];
       if (!crateDir) {
         console.error(
           "Usage: clad mutate <crateDir> [--json] [--max N] [--concurrency N]"
         );
         process.exit(1);
       }
-      const asJson = args.includes("--json");
-      const maxMutants = parseIntFlag(args, "--max", 25);
-      const concurrency = parseIntFlag(args, "--concurrency", 4);
+      const asJson = rest.includes("--json");
+      const maxMutants = parseIntFlag(rest, "--max", 25);
+      const concurrency = parseIntFlag(rest, "--concurrency", 4);
       const report = await runSpecMutationSuiteAsync(config, crateDir, {
         maxMutants,
         concurrency,
@@ -387,18 +399,22 @@ async function main(): Promise<void> {
     }
 
     case "verify": {
-      const crateDir = args[1];
+      const rest = args.slice(1);
+      const crateDir = collectPositionalArgs(
+        rest,
+        new Set(["--max", "--concurrency"])
+      )[0];
       if (!crateDir) {
         console.error(
           "Usage: clad verify <crateDir> [--mutate] [--max N] [--concurrency N] [--json] [--no-require-lock]"
         );
         process.exit(1);
       }
-      const asJson = args.includes("--json");
-      const requireSpecLock = !args.includes("--no-require-lock");
-      const runMutationChecks = args.includes("--mutate");
-      const maxMutants = parseIntFlag(args, "--max", 25);
-      const concurrency = parseIntFlag(args, "--concurrency", 4);
+      const asJson = rest.includes("--json");
+      const requireSpecLock = !rest.includes("--no-require-lock");
+      const runMutationChecks = rest.includes("--mutate");
+      const maxMutants = parseIntFlag(rest, "--max", 25);
+      const concurrency = parseIntFlag(rest, "--concurrency", 4);
       const receipt = await verifyCrateAndBuildReceiptAsync(config, crateDir, {
         requireSpecLock,
         runMutationChecks,

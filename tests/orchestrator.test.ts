@@ -21,10 +21,11 @@ afterEach(() => {
   }
 });
 
-const skipLiveAnttInCi = process.env.CI === "true" && !loadConfig().anttBinPath;
+const skipLiveAntt =
+  !loadConfig().anttBinPath && process.env.CLAD_REQUIRE_LIVE_ANTT !== "true";
 
 describe("CentralOrchestrator end-to-end verified pipeline", () => {
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "blocks spec-gaming attempt, repairs proof, passes live AnTT, and issues Audit Receipt",
     async () => {
     const crateDir = mkdtempSync(join(tmpdir(), "rattle-e2e-"));
@@ -213,7 +214,7 @@ invert on = off
     }
   );
 
-  test.skipIf(skipLiveAnttInCi)(
+  test.skipIf(skipLiveAntt)(
     "runPipeline enforces human Spec Review Gate (abort on reject, full verify+mutate on approve)",
     async () => {
     const crateDir = mkdtempSync(join(tmpdir(), "clad-pipeline-"));
