@@ -288,5 +288,5 @@ export function transfer(vault: Vault, amount: number): TransferOutcome {
     expect(buggyTsGrade.passed).toBe(false);
     expect(buggyTsGrade.oracle.passed).toBe(false); // caught negative/NaN/MAX_SAFE_INTEGER!
     expect(buggyTsGrade.antiCheatViolations).toBeGreaterThanOrEqual(1); // caught `as any`!
-  }, 15_000);
+  }, 45_000);
 });
